@@ -415,6 +415,28 @@ async fn idle_hook_takeover_syncs_generation_for_next_claim() {
 }
 
 #[tokio::test]
+async fn front_ball_press_syncs_generation_for_next_claim() {
+    let mut r = rig("front-ball-sync");
+    // Hook bumps `generation` on `GuardEv::Front(Press::Ball)` while idle; `on_guard` delegates to `Takeover` and syncs `seen_gen` once.
+    let before = r.a.generation.fetch_add(1, Ordering::Release);
+    r.a.on_guard(GuardEv::Front(Press::Ball));
+    assert!(r.a.paused.is_none());
+    assert_eq!(r.a.generation.load(Ordering::Acquire), before + 1);
+    assert_eq!(r.a.seen_gen, before + 1);
+    // A subsequent claim uses the synchronized generation so execution is not spuriously aborted.
+    r.hear("点一下确定", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 5, y: 5 });
+    assert_eq!(r.a.acting.as_ref().unwrap().generation, before + 1);
+    // While busy, a hook-bumped `GuardEv::Front(Press::Ball)` pauses without double-bumping `generation`.
+    let busy_before = r.a.generation.fetch_add(1, Ordering::Release);
+    r.a.on_guard(GuardEv::Front(Press::Ball));
+    assert!(r.a.paused.is_some());
+    assert_eq!(r.a.generation.load(Ordering::Acquire), busy_before + 1);
+    assert_eq!(r.a.seen_gen, busy_before + 1);
+}
+
+#[tokio::test]
 async fn touching_the_mouse_while_nothing_is_going_on_is_no_takeover() {
     let mut r = rig("resting");
     r.a.practice = true;
