@@ -98,7 +98,7 @@ section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
-section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
+section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 8000 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
 section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0 });
@@ -219,7 +219,7 @@ impl Provider {
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
+                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 48_000,
                 url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
             },
         }
@@ -699,7 +699,7 @@ mod tests {
         let c = read("").unwrap();
         assert_eq!((values(&c), c.provider.tier.as_str(), c.live.pause_ms), (seldom, FAST, 700), "and nothing else");
         let c = read("[model]\nprovider = \"deepseek\"").unwrap();
-        assert!(values(&c) == often && c.provider.twice && c.provider.effort == "none");
+        assert!(values(&c) == often && !c.provider.twice && c.provider.effort == "none");
         // also when it says what the others have
         let own = read("[model]\nmax_parallel = 3\n[live]\nact_gate = 0.45").unwrap();
         assert_eq!(values(&own), (false, true, 3, 0.45, 2000));
@@ -848,6 +848,26 @@ mod tests {
         // whoever never touched it gets the new line with the next version
         let now = renew("[mouse]\nspeed = \"balanced\"\n", "[mouse]\nspeed = \"balanced\"\n", include_str!("../defaults/settings.toml"));
         assert!(now.contains("speed = \"fast\""), "{now}");
+    }
+
+    #[test]
+    fn conservative_request_defaults_and_opt_in_hedging() {
+        let openai = read("").unwrap();
+        assert_eq!(openai.model.hedge_ms, 8000);
+        assert!(!openai.provider.twice && !openai.provider.ahead && !openai.provider.second_look && openai.provider.plain_after_ms == 0);
+
+        let ds = read("[model]\nprovider = \"deepseek\"").unwrap();
+        assert_eq!(ds.model.hedge_ms, 8000);
+        assert!(!ds.provider.twice, "twice is disabled by default to avoid doubling token costs");
+        assert!(!ds.provider.ahead, "ahead speculative fan-out is disabled by default");
+        assert_eq!(ds.provider.plain_after_ms, 0, "plain_after_ms is opt-in by default");
+        assert!(ds.provider.second_look, "second_look stays enabled for small-target accuracy");
+
+        // Users can still opt in to maximum-latency-hedging mode or turn hedging completely off
+        let eager = read("[model]\nprovider = \"deepseek\"\nhedge_ms = 2500\n[provider.deepseek]\ntwice = true\nahead = true\nplain_after_ms = 4000\nsecond_look = false").unwrap();
+        assert_eq!((eager.model.hedge_ms, eager.provider.twice, eager.provider.ahead, eager.provider.plain_after_ms, eager.provider.second_look), (2500, true, true, 4000, false));
+        let off = read("[model]\nhedge_ms = 0").unwrap();
+        assert_eq!(off.model.hedge_ms, 0);
     }
 
     #[test]

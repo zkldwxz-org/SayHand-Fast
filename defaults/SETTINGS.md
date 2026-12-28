@@ -25,7 +25,7 @@ If something is broken: "Restore defaults" in the settings window. The files as 
 | Start earlier | lower `[live] act_gate` and `ask_every_ms` |
 | Wait until I have finished | `act_gate` up to 0.8, `ask_every_ms = 0`, `pause_ms = 1200` |
 | Cheaper (GPT) | `[provider.openai] tier = "default"`, which is "Normal" in the settings window: half the price per token, may be slower |
-| Cheaper (DeepSeek) | `[provider.deepseek] twice = false`: requests with a screenshot cost about half, and are slower now and then |
+| Faster tail latency (DeepSeek) | `[provider.deepseek] twice = true`: send every screenshot request twice and take the quicker answer, at about twice the cost |
 | More careful, even if slower | `effort` of the model in use to `low` or higher |
 | A limit per day | `[budget] daily_usd` |
 | Ignore what others say | raise `[live] gate` (just talk, GPT) or `deepseek_gate` (just talk, DeepSeek) |
@@ -58,7 +58,7 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 - `quick` (GPT false, DeepSeek true): open apps with a separate request without a screenshot, about 0.5 s faster.
 - `film` (true): the model may look at what appeared and vanished a moment ago. Kept in memory only, up to 96 MB.
 - `max_parallel` (GPT 1, DeepSeek 3): how many requests may run at once while the user is speaking.
-- `hedge_ms` (2500): when a request shows no activity for so many milliseconds, send another one and take the quicker answer.
+- `hedge_ms` (8000): when a request shows no activity for so many milliseconds, send another one and take the quicker answer. 0 turns it off.
 
 ### [provider.openai] and [provider.deepseek]
 
@@ -76,10 +76,10 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 DeepSeek only:
 
 - `show_press` (true): after a click that changed nothing, attach an enlarged picture of that spot.
-- `ahead` (true): think about the first step while it is still being decided whether the user has said enough.
+- `ahead` (false): think about the first step while it is still being decided whether the user has said enough.
 - `second_look` (true): look at an enlarged picture before clicking something narrow, such as an icon; about 1 s more.
-- `twice` (true): send every request with a screenshot twice at the same time and take the quicker answer, at about twice the cost.
-- `plain_after_ms` (4000): if nothing has happened after so long, ask again without thinking. 0 turns it off.
+- `twice` (false): send every request with a screenshot twice at the same time and take the quicker answer, at about twice the cost.
+- `plain_after_ms` (0): if nothing has happened after so long, ask again without thinking. 0 turns it off.
 - `halves` (false): attach enlarged left and right halves of the screen every time.
 
 `preset` from earlier versions means nothing any more and can be deleted.
