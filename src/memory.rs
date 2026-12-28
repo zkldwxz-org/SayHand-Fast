@@ -61,15 +61,24 @@ fn both_ends(s: &str, most: usize) -> String {
 /// Without passwords and keys, as far as they can be recognised.
 pub fn hide(s: &str) -> String {
     const HIDDEN: &str = "[不记]";
+    static AUTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)(Bearer|Basic)(\s+)([A-Za-z0-9_\-.~+/]{4,}=*)").expect("a pattern"));
     static NAMED: LazyLock<Regex> = LazyLock::new(|| {
         let what = "密码|口令|验证码|密钥|passwords?|passcode|passwd|api ?keys?";
         Regex::new(&format!(r#"(?i)({what})((?:\s|是|为|就|叫|改成|设成|换成|等于|is|was|[:：=“”"'，,])*)([A-Za-z0-9!@#$%^&*_.\-]{{4,}}|[零〇一二两三四五六七八九幺]{{4,}})"#)).expect("a pattern")
     });
     // Chinese letters count as parts of a word, and a number may stand right behind one
-    static KEYS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)(?:sk|pk|ghp|gho|github_pat|xox[a-z])[-_][A-Za-z0-9_\-*.]{8,}").expect("a pattern"));
+    static KEYS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?-u:\b)(?:(?:sk|pk|ghp|gho|github_pat|xox[a-z]|hf|npm|pypi)[-_][A-Za-z0-9_\-*.]{8,}|AIza[0-9A-Za-z_\-]{16,}|AKIA[0-9A-Z]{16}(?-u:\b)|eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]*)").expect("a pattern")
+    });
     static CARDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)[0-9](?:[ -]?[0-9]){12,18}(?-u:\b)").expect("a pattern"));
     static LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_\-]{24,}").expect("a pattern"));
-    let s = KEYS.replace_all(s, HIDDEN);
+    let s = AUTH.replace_all(s, |c: &regex::Captures| {
+        let is_bearer = c[1].eq_ignore_ascii_case("bearer");
+        let tok = &c[3];
+        let looks_b64 = tok.len() >= 8 && (tok.chars().any(|ch| !ch.is_ascii_alphabetic()) || (tok.chars().any(|ch| ch.is_ascii_uppercase()) && tok.chars().any(|ch| ch.is_ascii_lowercase())));
+        if is_bearer || looks_b64 { format!("{}{}{HIDDEN}", &c[1], &c[2]) } else { c[0].to_string() }
+    });
+    let s = KEYS.replace_all(&s, HIDDEN);
     let s = NAMED.replace_all(&s, |c: &regex::Captures| {
         // "password settings" is about passwords, "password is sesame" is one
         let one = !c[2].trim().is_empty() || c[3].chars().any(|c| !c.is_ascii_alphabetic());
@@ -145,7 +154,7 @@ impl Memory {
     }
 
     pub fn set_preferences(&self, text: &str) -> Result<()> {
-        let (text, path) = (text.replace("\r\n", "\n"), self.dir.join(PREFERENCES));
+        let (text, path) = (hide(&text.replace("\r\n", "\n")), self.dir.join(PREFERENCES));
         let text = text.trim();
         if text.is_empty() {
             return match std::fs::remove_file(&path) {
@@ -207,13 +216,13 @@ impl Memory {
             let f = self.file(d);
             std::fs::remove_file(&f).with_context(|| format!("无法删除 {}", f.display()))?;
         }
-        *CLEARED.lock().unwrap().entry(self.dir.clone()).or_default() += 1;
+        *CLEARED.lock().unwrap_or_else(|e| e.into_inner()).entry(self.dir.clone()).or_default() += 1;
         Ok(())
     }
 
     /// Goes up with every clearing: whoever is at work forgets what it knows of the records, too.
     pub fn cleared(&self) -> u64 {
-        CLEARED.lock().unwrap().get(&self.dir).copied().unwrap_or(0)
+        CLEARED.lock().unwrap_or_else(|e| e.into_inner()).get(&self.dir).copied().unwrap_or(0)
     }
 
     pub fn record(&self, from: DateTime<Local>, to: DateTime<Local>, e: &Entry) -> Result<()> {
@@ -347,17 +356,70 @@ pub mod tests {
     #[test]
     fn passwords_and_keys_are_not_kept() {
         for s in [
-            "帮我登录，密码是 hunter2!", "密码：一二三四五六", "验证码482913", "my password is Tr0ub4dor", "把 key 换成 sk-proj-Ab12_cd34EF",
-            "卡号6222 0212 3456 7890 123", "填 ghp_a1B2c3D4e5F6g7H8", "填 a1B2c3D4e5F6g7H8i9J0k1L2m3",
+            "帮我登录，密码是 hunter2!",
+            "密码：一二三四五六",
+            "验证码482913",
+            "my password is Tr0ub4dor",
+            "把 key 换成 sk-proj-Ab12_cd34EF",
+            "卡号6222 0212 3456 7890 123",
+            "填 ghp_a1B2c3D4e5F6g7H8",
+            "填 a1B2c3D4e5F6g7H8i9J0k1L2m3",
+            "Authorization: Bearer tok_secret_987654",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "Google key AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+            "AWS key AKIAIOSFODNN7EXAMPLE",
+            "HF token hf_aBcDeFgHiJkLmNoPqR",
+            "npm token npm_aBcDeFgHiJkLmNoPqR",
+            "PyPI token pypi-AgEIcHlwaS5vcmcCJGY",
         ] {
             let h = hide(s);
             assert!(h.contains("[不记]"), "{s} -> {h}");
-            for secret in ["hunter2", "一二三四", "482913", "Tr0ub4dor", "Ab12", "3456", "a1B2"] {
+            for secret in [
+                "hunter2",
+                "一二三四",
+                "482913",
+                "Tr0ub4dor",
+                "Ab12",
+                "3456",
+                "a1B2",
+                "tok_secret_987654",
+                "dXNlcjpwYXNz",
+                "eyJhbGci",
+                "AIzaSyDa",
+                "AKIAIOSFODNN7EXAMPLE",
+                "hf_aBcDeF",
+                "npm_aBcDeF",
+                "pypi-AgEI",
+            ] {
                 assert!(!h.contains(secret), "{s} -> {h}");
             }
         }
-        for s in ["比较三家显卡的价格", "忘记密码怎么办", "打开 RTX 5090 的页面", "改一下密码设置", "电话 13800138000", "open the password settings", "2026-12-27 的会议", "看 this-is-a-rather-long-name-of-a-file"] {
+        for s in [
+            "比较三家显卡的价格",
+            "忘记密码怎么办",
+            "打开 RTX 5090 的页面",
+            "改一下密码设置",
+            "电话 13800138000",
+            "open the password settings",
+            "Basic settings for the app",
+            "2026-12-27 的会议",
+            "看 this-is-a-rather-long-name-of-a-file",
+        ] {
             assert_eq!(hide(s), s);
+        }
+    }
+
+    #[test]
+    fn set_preferences_redacts_secrets() {
+        let f = Folder::new("preferences-redact");
+        let m = f.memory(7);
+        m.set_preferences("以后少说话\n密码是 hunter2!\nAuthorization: Bearer my_secret_token\nAWS AKIAIOSFODNN7EXAMPLE").unwrap();
+        let saved = m.preferences();
+        assert!(saved.contains("以后少说话"), "{saved}");
+        assert!(saved.contains("[不记]"), "{saved}");
+        for secret in ["hunter2", "my_secret_token", "AKIAIOSFODNN7EXAMPLE"] {
+            assert!(!saved.contains(secret), "{saved}");
         }
     }
 

@@ -29,33 +29,38 @@ pub struct Verdict {
     pub warp: Option<Point>,
 }
 
-/// The second part: whether we hold keys down.
-pub struct Lease(Mutex<State>, AtomicBool);
+/// The second part: whether we hold keys down. The third: fast-path flag for whether the pointer is loaned.
+pub struct Lease(Mutex<State>, AtomicBool, AtomicBool);
 
 impl Default for Lease {
     fn default() -> Self {
-        Self(Mutex::new(State { hold: Hold::Free, home: (0, 0), moved: None }), AtomicBool::new(false))
+        Self(Mutex::new(State { hold: Hold::Free, home: (0, 0), moved: None }), AtomicBool::new(false), AtomicBool::new(false))
     }
 }
 
 impl Lease {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The user moved the real mouse less than `gap` ago.
     pub fn in_use(&self, gap: Duration) -> bool {
-        self.0.lock().unwrap().moved.is_some_and(|t| t.elapsed() < gap)
+        self.lock().moved.is_some_and(|t| t.elapsed() < gap)
     }
 
     /// `cursor` is read only after the user's movement is being held back, so no movement gets lost.
     pub fn begin(&self, cursor: impl FnOnce() -> Point, longest: Duration) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.lock();
         if s.hold != Hold::Parked {
             s.home = cursor();
         }
         s.hold = Hold::Borrowed(Instant::now() + longest);
+        self.2.store(true, Ordering::Release);
     }
 
     /// Something is being dragged, which takes longer than a click.
     pub fn extend(&self, longest: Duration) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.lock();
         if matches!(s.hold, Hold::Borrowed(_)) {
             s.hold = Hold::Borrowed(Instant::now() + longest);
         }
@@ -72,7 +77,7 @@ impl Lease {
     }
 
     pub fn park(&self) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.lock();
         if s.hold != Hold::Free {
             s.hold = Hold::Parked;
         }
@@ -80,21 +85,25 @@ impl Lease {
 
     /// Where the pointer has to go back to, including what the user moved meanwhile. None if nothing is on loan.
     pub fn home(&self) -> Option<Point> {
-        let s = self.0.lock().unwrap();
+        if !self.2.load(Ordering::Acquire) {
+            return None;
+        }
+        let s = self.lock();
         (s.hold != Hold::Free).then_some(s.home)
     }
 
     pub fn end(&self) -> Option<Point> {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.lock();
         let home = (s.hold != Hold::Free).then_some(s.home);
         s.hold = Hold::Free;
+        self.2.store(false, Ordering::Release);
         home
     }
 
     // ---- called by the mouse hook for real events only ----
 
     pub fn on_move(&self, d: Point, now: Instant) -> Verdict {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.lock();
         s.moved = Some(now);
         if s.hold == Hold::Free {
             return Verdict::default();
@@ -104,19 +113,24 @@ impl Lease {
             return Verdict { hide: true, warp: None };
         }
         s.hold = Hold::Free;
+        self.2.store(false, Ordering::Release);
         Verdict { hide: true, warp: Some(s.home) }
     }
 
     /// A click or a turn of the wheel during a loan would hit our target instead of what the user points at, so it is
     /// dropped. While we may have a button down the pointer stays; the executor gives it back within milliseconds.
     pub fn on_press(&self, now: Instant) -> Verdict {
-        let mut s = self.0.lock().unwrap();
+        if !self.2.load(Ordering::Acquire) {
+            return Verdict::default();
+        }
+        let mut s = self.lock();
         match s.hold {
             Hold::Free => return Verdict::default(),
             Hold::Borrowed(until) if now < until => return Verdict { hide: true, warp: None },
             _ => {}
         }
         s.hold = Hold::Free;
+        self.2.store(false, Ordering::Release);
         Verdict { hide: true, warp: Some(s.home) }
     }
 }
@@ -171,5 +185,24 @@ mod tests {
         l.park();
         assert_eq!(l.on_press(now), Verdict { hide: true, warp: Some((10, 10)) });
         assert_eq!(l.end(), None);
+    }
+
+    #[test]
+    fn poisoned_lease_recovers_without_panicking() {
+        let l = std::sync::Arc::new(Lease::default());
+        let l2 = l.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = l2.0.lock().unwrap();
+            panic!("poison lease");
+        })
+        .join();
+        assert!(l.0.is_poisoned());
+        let now = Instant::now();
+        assert_eq!(l.home(), None);
+        assert_eq!(l.on_press(now), Verdict::default());
+        assert_eq!(l.on_move((1, 2), now), Verdict::default());
+        l.begin(|| (10, 20), LONG);
+        assert_eq!(l.home(), Some((10, 20)));
+        assert_eq!(l.end(), Some((10, 20)));
     }
 }

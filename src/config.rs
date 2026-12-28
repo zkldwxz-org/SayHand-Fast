@@ -492,8 +492,8 @@ impl Config {
             return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}"));
         }
         for (place, url) in [(section.as_str(), &b.url), ("[live]", live.as_ref().map_or(&b.url, |l| &l.url)), ("[transcribe]", &transcriber.url)] {
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err(format!("{place} url 应以 https:// 或 http:// 开头，当前为 \"{url}\""));
+            if !url_allowed(url) {
+                return Err(format!("{place} url 须以 https:// 开头（仅 localhost、127.0.0.1、[::1] 允许 http://），当前为 \"{url}\""));
             }
         }
         if b.model.trim().is_empty() {
@@ -664,6 +664,29 @@ pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<Str
         return Err(format!("无法修改 [{section}] {key}，请在设置文件中手动修改"));
     }
     Ok(text)
+}
+
+/// HTTPS is allowed for any host; cleartext HTTP is only allowed for loopback addresses (`localhost`, `127.0.0.1`, `[::1]`).
+fn url_allowed(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(after) = authority.strip_prefix("[::1]") {
+        return after.is_empty() || after.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port && (p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
 }
 
 #[cfg(test)]
@@ -893,5 +916,37 @@ mod tests {
         assert_eq!(Config::load(&path, None, Some(AuthMode::Chatgpt)).unwrap().provider.auth, AuthMode::Chatgpt);
         assert!(Config::load(&path, Some("deepseek"), Some(AuthMode::Chatgpt)).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn cleartext_http_is_only_allowed_for_loopback() {
+        for ok in [
+            "https://api.openai.com/v1",
+            "https://proxy.example.com/v1",
+            "http://localhost",
+            "http://localhost:8080/v1",
+            "http://LOCALHOST:8080/v1",
+            "http://127.0.0.1/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(read(&format!("[provider.openai]\nurl = \"{ok}\"")).is_ok(), "should allow {ok}");
+        }
+        for bad in [
+            "http://api.openai.com/v1",
+            "http://example.com/v1",
+            "http://192.168.1.10:8080/v1",
+            "http://localhost.evil.com/v1",
+            "http://127.0.0.1.evil.com/v1",
+            "http://localhost@evil.com/v1",
+            "http://[::1]evil.com/v1",
+            "http://localhost:abc/v1",
+            "ftp://localhost/v1",
+        ] {
+            assert!(read(&format!("[provider.openai]\nurl = \"{bad}\"")).is_err(), "should reject {bad}");
+        }
+        assert!(read("[provider.openai]\nlive = \"gpt-live-1.2\"\n[live]\nurl = \"http://example.com/v1\"").is_err());
+        assert!(read("[transcribe.openai]\nurl = \"http://example.com/v1\"").is_err());
     }
 }
