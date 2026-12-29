@@ -332,7 +332,18 @@ const PAGES = {
     const row = (l, i) => {
       const e = el("div", { class: "line" + (fresh === "l-" + i ? " fresh" : "") },
         el("input", { value: l, id: "l-" + i, "aria-label": w("prefs"), maxlength: room(l), spellcheck: "false", onchange: (ev) => { const text = ev.target.value.trim(); p.lines.splice(i, 1, ...(text ? [text] : [])); send(); draw(); }, onkeydown: (ev) => ev.key === "Enter" && !ev.isComposing && ev.target.blur() }),
-        el("button", { class: "ico", "aria-label": w("drop"), onclick: () => { e.classList.add("gone"); setTimeout(() => { p.lines.splice(i, 1); send(); draw(); }, 220); } }, icon("drop")));
+        el("button", { class: "ico", "aria-label": w("drop"), onclick: () => {
+          if (e.classList.contains("gone")) return;
+          const idx = [...e.parentElement.querySelectorAll(".line")].filter((n) => !n.classList.contains("gone") && n.querySelector("button")).indexOf(e);
+          if (idx < 0) return;
+          e.classList.add("gone");
+          p.lines.splice(idx, 1);
+          send();
+          setTimeout(() => {
+            e.remove();
+            if (view.page === "prefs" && !document.querySelector(".line.gone")) draw();
+          }, 220);
+        } }, icon("drop")));
       return e;
     };
     const add = (ev) => {
@@ -489,10 +500,11 @@ function grab() {
 function move(to) {
   if (view.grab) tell("grab", { on: false });
   const from = view.page;
+  const wasBusy = view.busy;
   if (to.page && to.page !== from) view = { ...view, busy: false, wrong: "", sure: "", said: "", key: "", as: "" };
   view.grab = false;
   if (to.page && to.page !== from) view.pick = false;
-  if (from === "login" && view.busy && to.page && to.page !== "login") tell("cancel");
+  if (from === "login" && wasBusy && to.page && to.page !== "login") tell("cancel");
   const other = to.page && to.page !== from;
   if (other) document.getElementById("page").classList.toggle("back", BACK[from]?.() === to.page);
   view = { ...view, ...to };

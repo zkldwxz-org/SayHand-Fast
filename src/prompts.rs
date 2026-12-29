@@ -351,7 +351,9 @@ pub fn read_text(path: &Path) -> Result<String> {
 }
 
 pub fn write_text(path: &Path, text: &str) -> Result<()> {
-    std::fs::create_dir_all(path.parent().expect("a file in a folder"))?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     // the mark at the start tells every editor how the letters are written
     std::fs::write(path, format!("\u{feff}{}", text.replace('\n', "\r\n"))).with_context(|| format!("无法写入 {}", path.display()))
 }

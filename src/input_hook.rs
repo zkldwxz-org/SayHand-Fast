@@ -384,8 +384,16 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
         };
         STATE.set(Some((core, Box::new(sink))));
         let module = GetModuleHandleW(None).ok().map(|m| m.into());
-        let hooks = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module, 0)
-            .and_then(|k| Ok((k, SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0)?)));
+        let hooks = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module, 0) {
+            Ok(k) => match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) {
+                Ok(m) => Ok((k, m)),
+                Err(e) => {
+                    let _ = UnhookWindowsHookEx(k);
+                    Err(e)
+                }
+            },
+            Err(e) => Err(e),
+        };
         let up = hooks.as_ref().ok().copied();
         let _ = tx.send(hooks.map(|_| Hooks(GetCurrentThreadId())).map_err(|e| anyhow!("无法安装键鼠钩子：{e}")));
         let Some((keys, mouse)) = up else { return };

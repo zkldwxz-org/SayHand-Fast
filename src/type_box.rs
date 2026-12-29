@@ -273,7 +273,7 @@ unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: 
     unsafe {
         let module = GetModuleHandleW(None)?;
         let class = w!("sayhand line");
-        BRUSH.set(CreateSolidBrush(COLORREF(0xFFFFFF)));
+        let brush = CreateSolidBrush(COLORREF(0xFFFFFF));
         // registering twice is harmless
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: class, hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0), hCursor: LoadCursorW(None, IDC_IBEAM)?, ..Default::default() });
         let letters = CreateFontW(-(font.round() as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
@@ -286,12 +286,33 @@ unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: 
             m.tmHeight.max(1)
         };
         let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
-        let hwnd = CreateWindowExW(ex, class, w!("SayHand"), WS_POPUP | WS_CLIPCHILDREN, x, y, sizes.short, row, None, None, Some(module.into()), None)?;
+        let hwnd = match CreateWindowExW(ex, class, w!("SayHand"), WS_POPUP | WS_CLIPCHILDREN, x, y, sizes.short, row, None, None, Some(module.into()), None) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = DeleteObject(letters.into());
+                let _ = DeleteObject(brush.into());
+                return Err(e.into());
+            }
+        };
         // the model never sees what is only for us
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA)?;
+        if let Err(e) = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) {
+            let _ = DestroyWindow(hwnd);
+            let _ = DeleteObject(letters.into());
+            let _ = DeleteObject(brush.into());
+            return Err(e.into());
+        }
         let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
-        let edit = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), None, style, 0, 0, sizes.short, row, Some(hwnd), None, Some(module.into()), None)?;
+        let edit = match CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), None, style, 0, 0, sizes.short, row, Some(hwnd), None, Some(module.into()), None) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                let _ = DeleteObject(letters.into());
+                let _ = DeleteObject(brush.into());
+                return Err(e.into());
+            }
+        };
+        BRUSH.set(brush);
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(letters.0 as usize)), Some(LPARAM(0)));
         let usual = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
         USUAL.set(std::mem::transmute::<isize, WNDPROC>(usual));

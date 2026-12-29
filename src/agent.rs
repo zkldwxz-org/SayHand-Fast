@@ -2397,11 +2397,17 @@ impl Agent {
         let mine = self.acting.as_ref().is_none_or(|a| a.flight == id && a.running.is_none() && self.marking.is_some());
         let by_task = self.by_task();
         let Some(f) = self.flights.get_mut(&id) else {
-            // given up before its end, but the conversation can go on from it
-            if let ModelEv::End { calls, tokens, place, .. } = e
-                && let Some(known) = self.tails.remove(&id)
-            {
-                self.adopt(id, known, place, calls, tokens);
+            // given up before its end, but the conversation can go on from it; always drop `tails` on failure so raw frames never leak
+            match e {
+                ModelEv::End { calls, tokens, place, .. } => {
+                    if let Some(known) = self.tails.remove(&id) {
+                        self.adopt(id, known, place, calls, tokens);
+                    }
+                }
+                ModelEv::Failed(_) => {
+                    self.tails.remove(&id);
+                }
+                _ => {}
             }
             return;
         };
@@ -2787,8 +2793,10 @@ impl Agent {
         let q = Duration::from_millis(self.cfg.screen.quiet_ms);
         let patient = Settle::patient(q);
         let (since, s) = if news { (now - q, Settle { first: q, max: patient.max + q, ..patient }) } else { (now, patient) };
+        let gen_ = self.generation.clone();
+        let g0 = self.seen_gen;
         std::thread::spawn(move || {
-            store.settle(since, s, || false);
+            store.settle(since, s, || gen_.load(Ordering::Acquire) != g0);
             let _ = tx.send(Ev::ScreenWaited(task));
         });
     }
@@ -3093,6 +3101,8 @@ impl Agent {
     /// The task is over. But while marks still show the user what to do, it has to be known what for once the user has clicked.
     /// And one that has a name, or that the user has only taken over for a while, is not over because nobody says anything.
     fn end_task(&mut self, why: &str) {
+        let live = self.ink.watch.seen().marks;
+        self.placed.retain(|p| live.iter().any(|m| m.id == p.id));
         let open = self.task.finished.is_none() && (self.name.is_some() || self.paused.is_some() || self.task.step);
         if !open && (self.task.touched.elapsed() > TEACHING || !self.teaching()) {
             return self.stop_task(why);
@@ -3353,6 +3363,8 @@ impl Agent {
     /// End the current task. It is kept, for the user may want to go on with it.
     fn stop_task(&mut self, why: &str) {
         self.drop_work();
+        let live = self.ink.watch.seen().marks;
+        self.placed.retain(|p| live.iter().any(|m| m.id == p.id));
         (self.name, self.halted, self.sharp, self.closer, self.filmed) = (None, false, false, None, None);
         let by_user = matches!(why, SAID_STOP | HOTKEY_STOP | PRESSED_STOP);
         if by_user {
@@ -3783,8 +3795,10 @@ impl Agent {
             }
             let (store, tx, task) = (self.store.clone(), self.tx.clone(), self.task.id);
             let q = Duration::from_millis(self.cfg.screen.quiet_ms);
+            let gen_ = self.generation.clone();
+            let g0 = self.seen_gen;
             std::thread::spawn(move || {
-                store.settle(Instant::now() - q, Settle { first: q, quiet: q, max: q * 6 }, || false);
+                store.settle(Instant::now() - q, Settle { first: q, quiet: q, max: q * 6 }, || gen_.load(Ordering::Acquire) != g0);
                 let _ = tx.send(Ev::ScreenWaited(task));
             });
         }

@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWM
 use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateSolidBrush, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -57,25 +57,33 @@ pub fn is_open() -> bool {
 
 /// The one that is open; 0: none, -1: it is just being made.
 static OPEN: AtomicIsize = AtomicIsize::new(0);
+/// Set if `close()` arrived while the window was still being created (`OPEN == -1`).
+static CLOSE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// The page that is wanted: "account", "speak", or "" for the first one.
 static WANTED: Mutex<&str> = Mutex::new("");
 
 /// Show it, or bring it to the front.
 pub fn open(app: Arc<App>, page: &'static str) {
-    *WANTED.lock().unwrap() = page;
+    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = page;
     match OPEN.compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_) => drop(std::thread::spawn(move || {
-            let end = serve(app.clone());
-            OPEN.store(0, Ordering::SeqCst);
-            // whoever closes it in the middle of the first steps is through with them, too
-            app.guided(None);
-            app.greet();
-            if let Err(e) = end {
-                complain(&format!("{e:#}"));
-            }
-        })),
-        Err(-1) => {}
+        Ok(_) => {
+            CLOSE_PENDING.store(false, Ordering::SeqCst);
+            drop(std::thread::spawn(move || {
+                let end = serve(app.clone());
+                CLOSE_PENDING.store(false, Ordering::SeqCst);
+                OPEN.store(0, Ordering::SeqCst);
+                // whoever closes it in the middle of the first steps is through with them, too
+                app.guided(None);
+                app.greet();
+                if let Err(e) = end {
+                    complain(&format!("{e:#}"));
+                }
+            }));
+        }
+        Err(-1) => {
+            CLOSE_PENDING.store(false, Ordering::SeqCst);
+        }
         Err(h) => unsafe {
             let h = HWND(h as *mut _);
             let _ = ShowWindow(h, SW_RESTORE);
@@ -89,6 +97,13 @@ pub fn close() {
     let h = OPEN.load(Ordering::SeqCst);
     if h > 0 {
         let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    } else if h == -1 {
+        CLOSE_PENDING.store(true, Ordering::SeqCst);
+        // Re-check in case creation just published the HWND.
+        let now = OPEN.load(Ordering::SeqCst);
+        if now > 0 && CLOSE_PENDING.swap(false, Ordering::SeqCst) {
+            let _ = unsafe { PostMessageW(Some(HWND(now as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
     }
 }
 
@@ -118,11 +133,15 @@ fn clipboard(h: HWND) -> Option<String> {
         OpenClipboard(Some(h)).ok()?;
         let read = || {
             let data = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+            let max_u16 = (GlobalSize(data) / size_of::<u16>()).min(4096);
+            if max_u16 == 0 {
+                return None;
+            }
             let p = GlobalLock(data).cast::<u16>();
             if p.is_null() {
                 return None;
             }
-            let n = (0..4096).take_while(|i| *p.add(*i) != 0).count();
+            let n = (0..max_u16).take_while(|i| *p.add(*i) != 0).count();
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
             let _ = GlobalUnlock(data);
             Some(s.trim().to_string())
@@ -141,14 +160,20 @@ fn copy(h: HWND, text: &str) -> windows::core::Result<()> {
         OpenClipboard(Some(h))?;
         let put = || {
             EmptyClipboard()?;
-            // it belongs to Windows from then on
             let data = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)?;
             let p = GlobalLock(data).cast::<u16>();
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                let _ = GlobalUnlock(data);
+            if p.is_null() {
+                let _ = GlobalFree(Some(data));
+                return Err(windows::core::Error::from_win32());
             }
-            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(data.0))).map(drop)
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+            let _ = GlobalUnlock(data);
+            // Windows owns `data` only after `SetClipboardData` succeeds.
+            if let Err(e) = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(data.0))) {
+                let _ = GlobalFree(Some(data));
+                return Err(e);
+            }
+            Ok(())
         };
         let done = put();
         let _ = CloseClipboard();
@@ -669,16 +694,27 @@ fn frame() -> Result<HWND> {
         let (on, k) = display(p);
         let module = GetModuleHandleW(None)?;
         let class = w!("sayhand settings");
-        // registering twice is harmless
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(proc),
-            hInstance: module.into(),
-            lpszClassName: class,
-            hbrBackground: CreateSolidBrush(COLORREF(PAGE)),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: tray::icon(tray::COLORED, 0).unwrap_or_default(),
-            ..Default::default()
-        });
+        // Only allocate class brush/icon on first registration to avoid leaking GDI handles on re-open.
+        let mut existing = WNDCLASSW::default();
+        if GetClassInfoW(Some(module.into()), class, &mut existing).is_err() {
+            let brush = CreateSolidBrush(COLORREF(PAGE));
+            let icon = tray::icon(tray::COLORED, 0).unwrap_or_default();
+            let atom = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                hInstance: module.into(),
+                lpszClassName: class,
+                hbrBackground: brush,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hIcon: icon,
+                ..Default::default()
+            });
+            if atom == 0 {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(brush.into());
+                if !icon.0.is_null() {
+                    let _ = DestroyIcon(icon);
+                }
+            }
+        }
         let (r, _) = place(on, k, k)?;
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("SayHand"), STYLE, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(module.into()), None)?;
         // as white as the page. Windows 10 does not know these, and keeps its own colors
@@ -686,7 +722,10 @@ fn frame() -> Result<HWND> {
             let _ = DwmSetWindowAttribute(hwnd, what, (&raw const color).cast(), size_of::<u32>() as u32);
         }
         if let Some(i) = tray::icon(tray::COLORED, GetSystemMetrics(SM_CXSMICON)) {
-            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(i.0 as isize)));
+            let prev = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(i.0 as isize)));
+            if prev.0 != 0 {
+                let _ = DestroyIcon(HICON(prev.0 as *mut _));
+            }
         }
         Ok(hwnd)
     }
@@ -714,7 +753,13 @@ fn inside(app: Arc<App>) -> Result<()> {
     let (controller, web) = match made {
         Ok(x) => x,
         Err(e) => {
-            let _ = unsafe { DestroyWindow(hwnd) };
+            unsafe {
+                let old = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(0)));
+                if old.0 != 0 {
+                    let _ = DestroyIcon(HICON(old.0 as *mut _));
+                }
+                let _ = DestroyWindow(hwnd);
+            }
             return Err(e.context(t("无法打开设置窗口", "The settings window can’t be opened")));
         }
     };
@@ -729,6 +774,9 @@ fn inside(app: Arc<App>) -> Result<()> {
         }
     });
     OPEN.store(hwnd.0 as isize, Ordering::SeqCst);
+    if CLOSE_PENDING.swap(false, Ordering::SeqCst) {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
     let html = CoTaskMemPWSTR::from(with_pictures(HTML).as_str());
     unsafe {
         web.NavigateToString(*html.as_ref().as_pcwstr())?;
@@ -743,7 +791,13 @@ fn inside(app: Arc<App>) -> Result<()> {
     if let Some(l) = WINDOW.take().and_then(|w| w.login) {
         l.abort();
     }
-    let _ = unsafe { DestroyWindow(hwnd) };
+    unsafe {
+        let old = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(0)));
+        if old.0 != 0 {
+            let _ = DestroyIcon(HICON(old.0 as *mut _));
+        }
+        let _ = DestroyWindow(hwnd);
+    }
     Ok(())
 }
 

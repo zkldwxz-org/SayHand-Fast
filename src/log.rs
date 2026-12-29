@@ -4,7 +4,7 @@ use crate::config;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,7 +16,7 @@ const PART: u64 = 16 << 20;
 const TIDY: Duration = Duration::from_secs(6 * 3600);
 
 struct Out {
-    file: File,
+    file: BufWriter<File>,
     dir: PathBuf,
     /// The name without its ending.
     stem: String,
@@ -48,7 +48,10 @@ impl Out {
         if self.written > 0 && self.written + line.len() as u64 > self.most {
             self.part += 1;
             match File::create(self.dir.join(self.name())) {
-                Ok(f) => (self.file, self.written) = (f, 0),
+                Ok(f) => {
+                    let _ = self.file.flush();
+                    (self.file, self.written) = (BufWriter::new(f), 0);
+                }
                 Err(_) => self.part -= 1,
             }
             self.tidy();
@@ -57,6 +60,7 @@ impl Out {
         }
         self.written += line.len() as u64;
         let _ = self.file.write_all(line.as_bytes());
+        let _ = self.file.flush();
     }
 
     /// In the background: the main loop writes the log, and must not wait for the disk.
@@ -74,7 +78,7 @@ impl Log {
     pub fn open(dir: &Path, text: bool) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let stem = format!("run-{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), std::process::id());
-        let file = File::create(dir.join(format!("{stem}.jsonl")))?;
+        let file = BufWriter::new(File::create(dir.join(format!("{stem}.jsonl")))?);
         let out = Out { file, dir: dir.into(), stem, part: 1, written: 0, most: PART, keep_days: 0, max_total: 0, tidied: Instant::now() };
         Ok(Self { out: Arc::new(Mutex::new(out)), t0: Instant::now(), audio0: Arc::default(), text, thoughts: false })
     }
@@ -83,7 +87,7 @@ impl Log {
     pub fn start(cfg: &config::Log) -> Result<Self> {
         let log = Self { thoughts: cfg.thoughts, ..Self::open(Path::new(&cfg.dir), cfg.text)? };
         let mut o = log.out.lock().unwrap();
-        (o.keep_days, o.max_total) = (cfg.keep_days, cfg.max_total_mb << 20);
+        (o.keep_days, o.max_total) = (cfg.keep_days, cfg.max_total_mb.saturating_mul(1 << 20));
         if o.max_total > 0 {
             // the file that is being written never counts for more than a quarter
             o.most = PART.min(o.max_total / 4);
@@ -154,7 +158,7 @@ pub fn tidy(dir: &Path, keep_days: u64, max_total: u64) {
         .collect();
     all.sort();
     let mut total: u64 = all.iter().map(|f| f.1).sum();
-    let oldest = SystemTime::now().checked_sub(Duration::from_secs(keep_days * 86_400)).filter(|_| keep_days > 0);
+    let oldest = SystemTime::now().checked_sub(Duration::from_secs(keep_days.saturating_mul(86_400))).filter(|_| keep_days > 0);
     for (at, size, path) in all {
         let (old, large) = (oldest.is_some_and(|o| at < o), max_total > 0 && total > max_total);
         if (old || large) && !in_use(&path) && std::fs::remove_file(&path).is_ok() {

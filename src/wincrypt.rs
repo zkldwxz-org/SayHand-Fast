@@ -59,7 +59,10 @@ fn dpapi(data: &[u8], f: impl Fn(*const CRYPT_INTEGER_BLOB, *mut CRYPT_INTEGER_B
     }
     unsafe {
         let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        std::ptr::write_bytes(out.pbData, 0, out.cbData as usize);
+        for i in 0..out.cbData as usize {
+            std::ptr::write_volatile(out.pbData.add(i), 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         LocalFree(Some(HLOCAL(out.pbData.cast())));
         Ok(v)
     }

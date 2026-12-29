@@ -305,7 +305,14 @@ impl Window {
             };
             let dc = CreateCompatibleDC(None);
             let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(Some(dc), &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let bitmap = match CreateDIBSection(Some(dc), &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    let _ = DestroyWindow(hwnd);
+                    return Err(e.into());
+                }
+            };
             SelectObject(dc, bitmap.into());
             Ok(Self { hwnd, dc, bitmap, bits: bits.cast(), base, scale, size, side, tip, at: (0, 0) })
         }

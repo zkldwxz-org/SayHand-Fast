@@ -73,7 +73,9 @@ impl Drop for Line {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let pc = self.pc.clone();
-        tokio::spawn(async move { pc.close().await });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move { pc.close().await });
+        }
     }
 }
 

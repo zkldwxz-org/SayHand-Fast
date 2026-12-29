@@ -345,9 +345,11 @@ fn holds(r: &Rf, p: P) -> bool {
     (r[0]..r[2]).contains(&p.0) && (r[1]..r[3]).contains(&p.1)
 }
 
+const MAX_SEGMENT_STEPS: usize = 2048;
+
 /// Points along a-b every `step` pixels, a included, b excluded.
 fn along(a: P, b: P, step: f32, out: &mut Vec<P>) {
-    let n = (dist(a, b) / step).ceil().max(1.0) as usize;
+    let n = ((dist(a, b) / step.max(0.5)).ceil().max(1.0) as usize).min(MAX_SEGMENT_STEPS);
     out.extend((0..n).map(|i| lerp(a, b, i as f32 / n as f32)));
 }
 
@@ -365,7 +367,7 @@ fn smooth(pts: &[P], step: f32) -> Vec<P> {
     for i in 0..pts.len() - 1 {
         let (p0, p1, p2) = (pts[i.saturating_sub(1)], pts[i], pts[i + 1]);
         let p3 = pts[(i + 2).min(pts.len() - 1)];
-        let n = (dist(p1, p2) / step).ceil().max(1.0) as usize;
+        let n = ((dist(p1, p2) / step.max(0.5)).ceil().max(1.0) as usize).min(MAX_SEGMENT_STEPS);
         for k in 0..n {
             let t = k as f32 / n as f32;
             let (t2, t3) = (t * t, t * t * t);
@@ -536,7 +538,7 @@ impl Mark {
                 let (cx, cy, rx, ry) = ((o[0] + o[2]) / 2.0, (o[1] + o[3]) / 2.0, (o[2] - o[0]) / 2.0, (o[3] - o[1]) / 2.0);
                 let (a0, sweep) = (-2.0 + 0.3 * noise(sd, 1), std::f32::consts::TAU + 0.35 + 0.1 * noise(sd, 2));
                 let (f1, f2) = (noise(sd, 3) * 3.0, noise(sd, 4) * 3.0);
-                let n = ((rx + ry) * std::f32::consts::PI / 4.0).max(48.0) as usize;
+                let n = (((rx + ry) * std::f32::consts::PI / 4.0).max(48.0) as usize).min(MAX_SEGMENT_STEPS);
                 let (e, loose) = (self.roundness(), (100.0 * self.scale() / rx.max(ry)).min(1.0));
                 // the loop opens a little, so start and end do not meet exactly
                 vec![(0..=n)
@@ -566,7 +568,7 @@ impl Mark {
                 // between two boxes of a diagram an arrow is nearly straight
                 let bend = if self.ties.iter().all(Option::is_some) { 0.012 } else { 0.07 } * l * if noise(sd, 1) < 0.0 { -1.0 } else { 1.0 };
                 let c = ((a.0 + b.0) / 2.0 - dy / l * bend, (a.1 + b.1) / 2.0 + dx / l * bend);
-                let n = (l / (5.0 * s)).ceil().max(8.0) as usize;
+                let n = ((l / (5.0 * s).max(0.5)).ceil().max(8.0) as usize).min(MAX_SEGMENT_STEPS);
                 let shaft: Vec<P> = (0..=n)
                     .map(|i| {
                         let t = i as f32 / n as f32;

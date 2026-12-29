@@ -647,9 +647,28 @@ pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<Str
     let new = format!("{key} = {value}");
     if let Some(e) = entries(own).iter().find(|e| e.on && e.path == path) {
         let old = &text[e.line];
-        // the remark behind it stays, where it was if there is room
-        let remark = old.find(" #").map(|i| old[i + 1..].to_string());
-        let at = old.find(" #").map_or(0, |i| old[..i + 1].chars().count());
+        let remark_at = {
+            let (mut quote, mut esc, mut found) = (None::<char>, false, None);
+            for (i, c) in old.char_indices() {
+                if let Some(q) = quote {
+                    if esc {
+                        esc = false;
+                    } else if c == '\\' && q == '"' {
+                        esc = true;
+                    } else if c == q {
+                        quote = None;
+                    }
+                } else if c == '"' || c == '\'' {
+                    quote = Some(c);
+                } else if c == '#' && old[..i].ends_with(' ') {
+                    found = Some(i - 1);
+                    break;
+                }
+            }
+            found
+        };
+        let remark = remark_at.map(|i| old[i + 1..].to_string());
+        let at = remark_at.map_or(0, |i| old[..i + 1].chars().count());
         text[e.line] = remark.map_or(new.clone(), |r| format!("{new:<w$}{r}", w = at.max(new.len() + 1)));
     } else if let Some(i) = text.iter().position(|l| l.split('#').next().unwrap_or("").trim() == format!("[{section}]")) {
         text.insert(i + 1, new);

@@ -39,11 +39,18 @@ pub struct Dib {
 
 impl Dib {
     pub fn new(w: i32, h: i32) -> Result<Self> {
+        let (w, h) = (w.clamp(1, 16384), h.clamp(1, 16384));
         let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
         unsafe {
             let dc = CreateCompatibleDC(None);
             let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(Some(dc), &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let bitmap = match CreateDIBSection(Some(dc), &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    return Err(e.into());
+                }
+            };
             SelectObject(dc, bitmap.into());
             Ok(Self { dc, bitmap, bits: bits.cast(), w, h })
         }
@@ -137,12 +144,13 @@ impl D2 {
 
     /// Paint `draws` over `area` (whole desktop pixels) into the picture; returns its size in pixels.
     fn render(&mut self, draws: &[Draw], area: Rf) -> Result<(i32, i32)> {
-        let (w, h) = (((area[2] - area[0]) as i32).max(1), ((area[3] - area[1]) as i32).max(1));
-        if self.dib.as_ref().is_none_or(|d| d.w < w || d.h < h) {
-            // room to grow, so a mark that is being drawn does not need a new picture every frame
-            let round = |n: i32| (n + 255) / 256 * 256;
-            let (cw, ch) = self.dib.as_ref().map_or((0, 0), |d| (d.w, d.h));
-            self.dib = Some(Dib::new(round(w).max(cw), round(h).max(ch))?);
+        let (w, h) = (((area[2] - area[0]) as i32).clamp(1, 16384), ((area[3] - area[1]) as i32).clamp(1, 16384));
+        let round = |n: i32| ((n + 255) / 256 * 256).min(16384);
+        let (rw, rh) = (round(w), round(h));
+        let shrink = self.dib.as_ref().is_some_and(|d| (d.w as i64 * d.h as i64) > 4 * (rw as i64 * rh as i64) && d.w as i64 * d.h as i64 > 1024 * 1024);
+        if shrink || self.dib.as_ref().is_none_or(|d| d.w < w || d.h < h) {
+            let (nw, nh) = if shrink { (rw, rh) } else { let (cw, ch) = self.dib.as_ref().map_or((0, 0), |d| (d.w, d.h)); (rw.max(cw), rh.max(ch)) };
+            self.dib = Some(Dib::new(nw, nh)?);
         }
         let dib = self.dib.as_ref().expect("made above");
         let t = &self.target;
@@ -209,13 +217,22 @@ impl D2 {
                         }
                         let layout = self.layout(text, *font, x1 - x0 - 2.0 * pad.0 + 1.0)?;
                         let (at, mut from) = ((x0 + pad.0, y0 + pad.1), 0);
-                        // where each letter begins, in the units of the layout
+                        // where each letter begins, in the units of the layout; cache faint brushes by quantized alpha (0..=16)
+                        let mut faint_brushes: [Option<ID2D1SolidColorBrush>; 16] = Default::default();
                         let mut starts = vec![];
                         for (i, c) in text.chars().enumerate() {
                             let there = ((shown - i as f32) / soft).clamp(0.0, 1.0);
                             let n = c.len_utf16() as u32;
                             if there < 1.0 {
-                                let faint = t.CreateSolidColorBrush(&rgba(*color, there * alpha), None)?;
+                                let bucket = (there * 16.0).round().min(15.0) as usize;
+                                let faint = match &faint_brushes[bucket] {
+                                    Some(b) => b.clone(),
+                                    None => {
+                                        let b = t.CreateSolidColorBrush(&rgba(*color, (bucket as f32 / 16.0) * alpha), None)?;
+                                        faint_brushes[bucket] = Some(b.clone());
+                                        b
+                                    }
+                                };
                                 layout.SetDrawingEffect(&faint, DWRITE_TEXT_RANGE { startPosition: from, length: n })?;
                             }
                             starts.push(from);

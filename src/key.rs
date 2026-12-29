@@ -43,13 +43,24 @@ impl Key {
 
     /// Strip the key, and anything that looks like one, from text that came back from outside.
     pub fn redact(&self, s: &str) -> String {
-        let s = s.replace(&self.0, "[key]");
-        regex::Regex::new(r"sk-[A-Za-z0-9_\-*.]+").unwrap().replace_all(&s, "[key]").into_owned()
+        static SK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"sk-[A-Za-z0-9_\-*.]+").unwrap());
+        let s = if self.0.is_empty() { s.to_string() } else { s.replace(&self.0, "[key]") };
+        SK.replace_all(&s, "[key]").into_owned()
     }
 
     #[cfg(test)]
     pub fn fake(s: &str) -> Self {
         Self(s.into())
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        for b in bytes {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
