@@ -1041,8 +1041,8 @@ async fn a_part_of_the_screen_is_enlarged_when_it_asks_for_it() {
     r.type_in("点一下小格子");
     assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, [there(100, 100), there(200, 100)]);
     let all = all(&mut asked);
-    // the whole screen each time, and the part after each of the two times it was asked for
-    assert_eq!(all.iter().map(pictures).collect::<Vec<_>>(), [1, 3, 5, 6]);
+    // historical screen/zoom images are pruned; each turn sends only its current screen (or reuses the latest screen when unchanged) plus any new zoom
+    assert_eq!(all.iter().map(pictures).collect::<Vec<_>>(), [1, 2, 2, 1]);
     let news = |q: &Value| q["input"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str().map(String::from)).collect::<Vec<_>>();
     let t = news(&all[1]);
     let (at, whole) = (t.iter().position(|t| t.contains("you wanted to see")).unwrap(), t.iter().position(|t| t.starts_with("Screen now, 1722x966")).unwrap());
@@ -1073,7 +1073,7 @@ async fn small_things_are_looked_at_twice_and_nothing_overtakes_them() {
     assert_eq!(did, first, "in the order in which it wrote them; where the second look fails, the place stays");
     let all: Vec<Value> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
     let (looks, asks): (Vec<_>, Vec<_>) = all.iter().partition(|q| q["tools"][0]["name"] == "point");
-    assert_eq!((looks.len(), asks.len()), (9, 3), "only for what it calls small, and three times each");
+    assert_eq!((looks.len(), asks.len()), (9, 3), "only for what it calls small; probe once then fan out remaining votes on mismatch/not_here/error");
     assert!(looks[0]["input"].to_string().contains("要点的是：保存图标") && pictures(looks[0]) == 1 && looks[0]["reasoning"]["effort"] == "none");
     let log = r.written();
     assert!(log.contains("\"second_looks\":[") && log.contains("\"agreed\":true") && log.contains("HTTP 400"), "{log}");
@@ -1107,7 +1107,7 @@ async fn the_place_it_pressed_is_shown_if_nothing_changed() {
     r.type_in("点一下小格子");
     r.until_with("the end", |r| r.a.task.finished.is_some(), |step| step != there(100, 100)).await;
     let seen = all(&mut asked);
-    assert_eq!(seen.iter().map(pictures).collect::<Vec<_>>(), [1, 3, 3], "it is not told again");
+    assert_eq!(seen.iter().map(pictures).collect::<Vec<_>>(), [1, 2, 1], "old images and ONCE crops are not sent again");
     let said = texts(&seen[1]);
     assert!(said.contains("the very point you pressed, (100, 100)"), "{said}");
     assert!(!["missed", "did not hit", "press again", "nothing happened"].iter().any(|w| said.contains(w)), "whether it worked is not for us to say");
@@ -1125,7 +1125,7 @@ async fn both_halves_go_along_if_wanted() {
     r.type_in("点一下小格子");
     r.until("the end", |r| r.a.task.finished.is_some()).await;
     let seen = all(&mut asked);
-    assert_eq!(seen.iter().map(pictures).collect::<Vec<_>>(), [3, 4], "the old ones are not sent again");
+    assert_eq!(seen.iter().map(pictures).collect::<Vec<_>>(), [3, 3], "the old ones are not sent again");
     assert!(texts(&seen[0]).contains("The left part of the same screen") && texts(&seen[0]).contains("The right part"));
 }
 
@@ -1148,18 +1148,19 @@ async fn an_api_that_remembers_nothing_is_told_everything() {
     assert!(!first.to_string().contains("configuration_update"));
     assert!(texts(first).contains("点一下左边\nThat was said completely"));
     assert!(first["instructions"].as_str().unwrap().contains("用户按住一个键才开麦"), "the words for whole sentences");
-    // the second question: the first one, all of the answer, what became of it, and the news
+    // the second question: the first one (with its old screenshot pruned), all of the answer, what became of it, and the news
     let (a, b) = (first["input"].as_array().unwrap(), second["input"].as_array().unwrap());
-    assert_eq!(&b[..a.len()], &a[..]);
+    assert_eq!(b[0]["role"], a[0]["role"]);
+    assert!(b[0].to_string().contains("[previous image omitted]") && !b[0].to_string().contains("base64,"));
     let kinds = |v: &[Value]| v.iter().map(|i| i["type"].as_str().or(i["role"].as_str()).unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(kinds(&b[a.len()..])[..3], ["reasoning", "function_call", "function_call_output"], "{:?}", kinds(b));
-    assert_eq!((pictures(first), pictures(second)), (1, 2));
+    assert_eq!((pictures(first), pictures(second)), (1, 1));
     all.iter().for_each(complete);
     // the connection broke: it is told anew in words, with what was done
-    assert_eq!(pictures(broken), 3);
+    assert_eq!(pictures(broken), 1);
     assert_eq!(pictures(again), 1);
     assert!(texts(again).contains("click(300, 100) -> done"), "{}", texts(again));
-    assert_eq!(pictures(last), 2);
+    assert_eq!(pictures(last), 1);
     let log = r.written();
     assert!(log.contains("\"anew\"") && r.a.ledger.model() > 0.0);
 }

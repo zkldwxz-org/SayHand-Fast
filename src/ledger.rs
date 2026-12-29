@@ -235,6 +235,13 @@ impl Hold {
         self.ledger.lock().held -= self.est;
         self.ledger.charge(self.kind, usd, info);
     }
+
+    /// Release a reserved hold for a request that was never actually sent.
+    pub fn cancel(mut self) {
+        self.settled = true;
+        let mut i = self.ledger.lock();
+        i.held = (i.held - self.est).max(0.0);
+    }
 }
 
 impl Drop for Hold {

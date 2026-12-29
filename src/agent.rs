@@ -3792,7 +3792,11 @@ impl Agent {
         let hedge = Duration::from_millis(self.cfg.model.hedge_ms);
         // one that can be heard thinking is not late
         let (ponders, heard) = (self.cfg.provider.ponders(), self.vision.lenient());
-        let late = self.flights.values_mut().filter(|f| !f.quick && !f.think && !ponders && f.ahead.is_none() && !f.looks() && !f.got && !f.hedged && if heard { f.heard_of } else { f.t0 }.elapsed() > hedge).map(|f| f.hedged = true).count();
+        let late = if hedge.is_zero() {
+            0
+        } else {
+            self.flights.values_mut().filter(|f| !f.quick && !f.think && !ponders && f.ahead.is_none() && !f.looks() && !f.got && !f.hedged && if heard { f.heard_of } else { f.t0 }.elapsed() > hedge).map(|f| f.hedged = true).count()
+        };
         if late > 0 && self.acting.is_none() {
             self.ask("hedge");
         }

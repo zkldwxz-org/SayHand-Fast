@@ -148,10 +148,60 @@ fn url(jpeg: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg))
 }
 
+/// Kind of image attached to a request, used to choose an appropriate OpenAI `detail` level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageKind {
+    /// Current full-screen frame: `sharp` is true for full-resolution screenshots and false for downscaled overview frames.
+    Screen { sharp: bool },
+    /// Enlarged high-precision crop (`look_closer`, `pressed`, `halves`, or `second_look`/`find`).
+    Zoom,
+    /// Earlier reference screen (`back`).
+    History,
+    /// Multi-frame motion strip (`film`).
+    Film,
+}
+
+fn image_detail(kind: ImageKind) -> &'static str {
+    match kind {
+        ImageKind::Zoom | ImageKind::Screen { .. } => "high",
+        ImageKind::Film => "auto",
+        ImageKind::History => "low",
+    }
+}
+
+/// Lightweight 64-bit FNV-1a fingerprint of a captured frame and its target upload size, for skipping unchanged full-screen re-encodes.
+fn frame_fingerprint(f: &Frame, size: (u32, u32)) -> u64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut h = OFFSET;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(PRIME);
+    };
+    mix(&mut h, f.w as u64);
+    mix(&mut h, f.h as u64);
+    mix(&mut h, f.x as i64 as u64);
+    mix(&mut h, f.y as i64 as u64);
+    mix(&mut h, f.display as u64);
+    mix(&mut h, size.0 as u64);
+    mix(&mut h, size.1 as u64);
+    let chunks = f.bgra.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        mix(&mut h, u64::from_le_bytes(c.try_into().unwrap()));
+    }
+    for &b in rem {
+        mix(&mut h, b as u64);
+    }
+    h
+}
+
 /// The pictures of one question as data URLs.
 #[derive(Default)]
 struct Pictures {
     now: Option<String>,
+    /// True when the current full-screen frame matched the previous turn's fingerprint and was not re-encoded.
+    unchanged: bool,
     back: Vec<(i32, String)>,
     views: Vec<(View, String)>,
     /// What it says, and the picture if there is one.
@@ -183,9 +233,12 @@ pub struct Vision {
     pub line: Option<Line>,
 }
 
+/// Upper bound on the SSE line buffer to prevent unbounded memory growth on malformed streams.
+const MAX_SSE_BUF: usize = 16 << 20;
+
 /// Where the pieces of an answer come from.
 enum Pieces {
-    Http { buf: Vec<u8>, stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> },
+    Http { buf: Vec<u8>, pos: usize, stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> },
     Line(Answer),
 }
 
@@ -194,15 +247,31 @@ impl Pieces {
     async fn next(&mut self) -> Result<Option<Value>> {
         match self {
             Self::Line(a) => Ok(Some(a.events.recv().await.context("连接已断开")?)),
-            Self::Http { buf, stream } => loop {
-                while let Some(p) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=p).collect();
+            Self::Http { buf, pos, stream } => loop {
+                while let Some(rel) = buf[*pos..].iter().position(|&b| b == b'\n') {
+                    let end = *pos + rel;
+                    let line = &buf[*pos..=end];
+                    *pos = end + 1;
                     if let Some(Ok(v)) = line.strip_prefix(b"data: ").map(serde_json::from_slice::<Value>) {
+                        if *pos > 4096 || *pos == buf.len() {
+                            buf.drain(..*pos);
+                            *pos = 0;
+                        }
                         return Ok(Some(v));
                     }
                 }
+                if *pos > 0 && (*pos > 4096 || buf.len() > MAX_SSE_BUF / 2) {
+                    buf.drain(..*pos);
+                    *pos = 0;
+                }
                 match stream.next().await {
-                    Some(chunk) => buf.extend_from_slice(&chunk?),
+                    Some(chunk) => {
+                        let chunk = chunk?;
+                        if buf.len() - *pos + chunk.len() > MAX_SSE_BUF {
+                            bail!("SSE 响应过大");
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
                     None => return Ok(None),
                 }
             },
@@ -473,12 +542,12 @@ impl Vision {
             }
         }
         let mut content = vec![json!({"type": "input_text", "text": a.text})];
-        let picture = |text: String, url: &str| [json!({"type": "input_text", "text": text}), json!({"type": "input_image", "image_url": url, "detail": "original"})];
+        let picture = |text: String, url: &str, kind: ImageKind| [json!({"type": "input_text", "text": text}), json!({"type": "input_image", "image_url": url, "detail": image_detail(kind)})];
         for (id, url) in &see.back {
-            content.extend(picture(format!("Earlier screen {id}, only to look at:"), url));
+            content.extend(picture(format!("Earlier screen {id}, only to look at:"), url, ImageKind::History));
         }
         for (view, url) in &see.views {
-            content.extend(picture(view.text.clone(), url).map(|mut part| {
+            content.extend(picture(view.text.clone(), url, ImageKind::Zoom).map(|mut part| {
                 if view.once {
                     part[ONCE] = json!(true);
                 }
@@ -486,14 +555,22 @@ impl Vision {
             }));
         }
         if let Some((text, url)) = &see.film {
-            content.extend(picture(text.clone(), url.as_deref().unwrap_or("")).into_iter().take(1 + url.is_some() as usize).map(|mut part| {
+            content.extend(picture(text.clone(), url.as_deref().unwrap_or(""), ImageKind::Film).into_iter().take(1 + url.is_some() as usize).map(|mut part| {
                 part[ONCE] = json!(true);
                 part
             }));
         }
         // the whole screen comes last: on it the model says where to press
         if let Some(url) = &see.now {
-            content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), url));
+            let sharp = m.small_height == 0 || a.size.1 > m.small_height;
+            content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), url, ImageKind::Screen { sharp }));
+        } else if see.unchanged {
+            let text = if see.views.is_empty() {
+                format!("Screen now, {}x{} pixels: unchanged since the last screenshot.", a.size.0, a.size.1)
+            } else {
+                format!("Screen now, {}x{} pixels: unchanged since the earlier full-screen screenshot above (crops above refer to that screenshot).", a.size.0, a.size.1)
+            };
+            content.push(json!({"type": "input_text", "text": text}));
         }
         input.push(json!({"role": "user", "content": content}));
         set("instructions", json!(self.prompts.main(self.case)));
@@ -565,7 +642,7 @@ impl Vision {
         if let Some(p) = self.auth.plan() {
             p.fit(&mut body)?;
         }
-        let mut pieces = Pieces::Http { buf: vec![], stream: Box::pin(self.send(body).await?.bytes_stream()) };
+        let mut pieces = Pieces::Http { buf: vec![], pos: 0, stream: Box::pin(self.send(body).await?.bytes_stream()) };
         let mut change = None;
         while let Some(e) = pieces.next().await? {
             match e["type"].as_str().unwrap_or("") {
@@ -595,7 +672,7 @@ impl Vision {
     async fn find(&self, picture: &str, (w, h): (u32, u32), what: &str, hold: Hold) -> Result<Option<(f64, f64)>> {
         let p = &self.prompts;
         let content = json!([{"type": "input_text", "text": p.tool("second_look_target").replace("{target}", what)}, {"type": "input_text", "text": format!("{w}x{h} pixels:")},
-            {"type": "input_image", "image_url": picture, "detail": "original"}]);
+            {"type": "input_image", "image_url": picture, "detail": image_detail(ImageKind::Zoom)}]);
         let mut body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
             "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]});
         if let Some(plan) = self.auth.plan() {
@@ -625,24 +702,50 @@ impl Vision {
                     return false;
                 }
             };
-            let mut all: FuturesUnordered<_> = holds.into_iter().map(|h| self.find(&picture, near.size, &target.what, h)).collect();
-            while let Some(r) = all.next().await {
-                let to = match r {
-                    Ok(Some(p)) => whole.on_whole(&near, p),
-                    Ok(None) => at,
+            let mut holds = holds.into_iter();
+            let mut not_here = 0usize;
+            let mut check = |r: Result<Option<(f64, f64)>>, said: &mut Vec<(i32, i32)>, trouble: &mut Vec<String>, not_here: &mut usize| -> Option<bool> {
+                match r {
+                    Ok(Some(p)) => {
+                        let to = whole.on_whole(&near, p);
+                        said.push(to);
+                        if near_by(to, at) {
+                            *said = vec![to];
+                            return Some(true);
+                        }
+                        if let Some(o) = said[..said.len() - 1].iter().find(|o| near_by(**o, to)) {
+                            *said = vec![((o.0 + to.0) / 2, (o.1 + to.1) / 2)];
+                            return Some(true);
+                        }
+                        None
+                    }
+                    Ok(None) => {
+                        *not_here += 1;
+                        if *not_here >= 2 {
+                            *said = vec![at];
+                            return Some(true);
+                        }
+                        None
+                    }
                     Err(e) => {
                         trouble.push(self.auth.redact(&format!("{e:#}")));
-                        continue;
+                        None
                     }
-                };
-                said.push(to);
-                if near_by(to, at) {
-                    said = vec![to];
-                    return true;
                 }
-                if let Some(o) = said[..said.len() - 1].iter().find(|o| near_by(**o, to)) {
-                    said = vec![((o.0 + to.0) / 2, (o.1 + to.1) / 2)];
-                    return true;
+            };
+            // Fast path: probe once first; if it agrees with the initial point, cancel unused holds without spending them.
+            if let Some(first) = holds.next() {
+                let r = self.find(&picture, near.size, &target.what, first).await;
+                if let Some(done) = check(r, &mut said, &mut trouble, &mut not_here) {
+                    holds.for_each(Hold::cancel);
+                    return done;
+                }
+            }
+            // On disagreement, `not_here`, or error, fan out the remaining votes concurrently to cap tail latency at 2x RTT.
+            let mut rest: FuturesUnordered<_> = holds.map(|h| self.find(&picture, near.size, &target.what, h)).collect();
+            while let Some(r) = rest.next().await {
+                if let Some(done) = check(r, &mut said, &mut trouble, &mut not_here) {
+                    return done;
                 }
             }
             false
@@ -683,17 +786,23 @@ impl Vision {
         *size = a.size;
         let whole = a.size;
         let twice = frame.clone().filter(|_| self.provider.second_look).map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale }, f));
-        let see = tokio::task::spawn_blocking(move || {
-            let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
+        let prev = a.link.as_ref().and_then(|l| l.from.as_ref().map(|p| (l.conn, p.response.clone()))).zip(self.line.clone());
+        let want_fp = a.link.is_some() && self.line.is_some();
+        let (see, frame_fp) = tokio::task::spawn_blocking(move || {
+            let frame_fp = frame.as_deref().filter(|_| want_fp).map(|f| frame_fingerprint(f, whole));
+            let unchanged = frame_fp.is_some_and(|fp| prev.as_ref().is_some_and(|((conn, resp), line)| line.frame_matches(*conn, resp, fp)));
+            let mut see = Pictures { unchanged, back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
             if let Some(f) = frame {
-                see.now = Some(url(&f.jpeg_in(quality, whole)?));
+                if !unchanged {
+                    see.now = Some(url(&f.jpeg_in(quality, whole)?));
+                }
                 see.views = views.into_iter().map(|v| v.jpeg(&f, quality).map(|j| (v, url(&j)))).collect::<Result<_>>()?;
             }
             see.film = film.map(|s| {
                 let picture = (!s.px.is_empty()).then(|| s.jpeg(quality).map(|j| url(&j))).transpose()?;
                 anyhow::Ok((s.text, picture))
             }).transpose()?;
-            anyhow::Ok(see)
+            anyhow::Ok((see, frame_fp))
         })
         .await??;
         let kb = see.now.iter().chain(see.views.iter().map(|v| &v.1)).chain(see.film.iter().filter_map(|f| f.1.as_ref())).map(|u| u.len()).sum::<usize>() / 1024;
@@ -712,7 +821,7 @@ impl Vision {
                 let resp = tokio::time::timeout(silent, self.send(body)).await.context("请求超时")??;
                 server = resp.headers().get("openai-processing-ms").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
                 headers = Some(t0.elapsed().as_millis() as u64);
-                Pieces::Http { buf: vec![], stream: Box::pin(resp.bytes_stream()) }
+                Pieces::Http { buf: vec![], pos: 0, stream: Box::pin(resp.bytes_stream()) }
             }
         };
 
@@ -757,6 +866,9 @@ impl Vision {
                         bail!("标注无法绘制");
                     }
                     let tokens = u["input_tokens"].as_u64().unwrap_or(0) + u["output_tokens"].as_u64().unwrap_or(0);
+                    if let (Some(line), Some(l), Some(fp), Some(id)) = (&self.line, &a.link, frame_fp, r["id"].as_str()) {
+                        line.remember_frame(l.conn, id, fp);
+                    }
                     let place = match (&a.link, &pieces, r["id"].as_str()) {
                         (Some(l), Pieces::Line(p), Some(id)) => Some(Place { conn: l.conn, response: id.into(), lane: p.lane.clone() }),
                         _ => None,
@@ -781,7 +893,7 @@ impl Vision {
                         };
                         match (e, twice.as_ref().filter(|_| small)) {
                             (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f)))
-                                if let Some(h) = hold.as_ref().map(|h| (0..VOTES).filter_map(|_| h.another(&self.provider.model, "", 0)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
+                                if let Some(h) = hold.as_ref().map(|h| (0..VOTES).filter_map(|_| h.another(&self.provider.model, "", 1)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
                             {
                                 later.push_back(Box::pin(self.clone().look_twice(*whole, f.clone(), action, call, t, h, looked.clone())));
                             }
@@ -1021,6 +1133,60 @@ mod tests {
         assert_eq!((effort(Api::OpenAi, false), effort(Api::OpenAi, true)), (json!("low"), json!("low")), "there the setting of the conversation stays");
     }
 
+    #[test]
+    fn image_detail_varies_by_image_kind_and_avoids_hardcoded_original() {
+        assert_eq!(image_detail(ImageKind::Zoom), "high");
+        assert_eq!(image_detail(ImageKind::Screen { sharp: true }), "high");
+        assert_eq!(image_detail(ImageKind::Screen { sharp: false }), "high");
+        assert_eq!(image_detail(ImageKind::Film), "auto");
+        assert_eq!(image_detail(ImageKind::History), "low");
+
+        let vision = Vision { http: client().unwrap(), auth: Auth::Key(crate::key::Key::fake("test")), provider: Provider::default(), quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
+        let view = View { area: [0, 0, 100, 100], size: (100, 100), ring: None, text: "The part of the screen you wanted to see, enlarged.".into(), once: false };
+        let see = Pictures {
+            now: Some("data:image/jpeg;base64,NOW".into()),
+            unchanged: false,
+            back: vec![(1, "data:image/jpeg;base64,BACK".into())],
+            views: vec![(view, "data:image/jpeg;base64,ZOOM".into())],
+            film: Some(("The place you wanted to watch:".into(), Some("data:image/jpeg;base64,FILM".into()))),
+        };
+        // Full-screen frames (both overview and sharp) use "high" for click precision; back uses "low"; zoom uses "high"; film uses "auto"
+        let overview_ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(1067, 600, 9))), size: (1067, 600), ..Ask::quick("看看".into(), (false, false)) };
+        let body = vision.body(&overview_ask, &see);
+        let details: Vec<&str> = body["input"][0]["content"].as_array().unwrap().iter().filter(|p| p["type"] == "input_image").filter_map(|p| p["detail"].as_str()).collect();
+        assert_eq!(details, ["low", "high", "auto", "high"]);
+        assert!(!body.to_string().contains("\"original\""));
+
+        // Sharp full-resolution screen (height > small_height = 600) uses "high"
+        let sharp_ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(1920, 1080, 9))), size: (1920, 1080), ..Ask::quick("看清".into(), (false, false)) };
+        let sharp_body = vision.body(&sharp_ask, &Pictures { now: Some("data:image/jpeg;base64,NOW".into()), ..Pictures::default() });
+        let sharp_details: Vec<&str> = sharp_body["input"][0]["content"].as_array().unwrap().iter().filter(|p| p["type"] == "input_image").filter_map(|p| p["detail"].as_str()).collect();
+        assert_eq!(sharp_details, ["high"]);
+    }
+
+    #[test]
+    fn frame_fingerprint_and_unchanged_screen_deduplication() {
+        let f1 = crate::frame::tests::flat(64, 36, 9);
+        let f2 = crate::frame::tests::flat(64, 36, 9);
+        assert_eq!(frame_fingerprint(&f1, (64, 36)), frame_fingerprint(&f2, (64, 36)), "identical frames share fingerprint");
+        assert_ne!(frame_fingerprint(&f1, (64, 36)), frame_fingerprint(&f1, (128, 72)), "target upload size change invalidates dedup");
+
+        let mut f3 = crate::frame::tests::flat(64, 36, 9);
+        f3.bgra[0] = 10;
+        assert_ne!(frame_fingerprint(&f1, (64, 36)), frame_fingerprint(&f3, (64, 36)), "single pixel change invalidates dedup");
+
+        let mut f4 = crate::frame::tests::flat(64, 36, 9);
+        f4.display = 1;
+        assert_ne!(frame_fingerprint(&f1, (64, 36)), frame_fingerprint(&f4, (64, 36)), "display change invalidates dedup");
+
+        let vision = Vision { http: client().unwrap(), auth: Auth::Key(crate::key::Key::fake("test")), provider: Provider::default(), quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
+        let ask = Ask { frame: Some(Arc::new(f1)), size: (1067, 600), ..Ask::quick("继续".into(), (false, false)) };
+        let body = vision.body(&ask, &Pictures { now: None, unchanged: true, ..Pictures::default() });
+        let parts = body["input"][0]["content"].as_array().unwrap();
+        assert!(!parts.iter().any(|p| p["type"] == "input_image"), "unchanged frame omits image payload");
+        assert!(parts.iter().any(|p| p["text"].as_str().is_some_and(|t| t.contains("Screen now, 1067x600 pixels: unchanged since the last screenshot."))));
+    }
+
     /// Ask on the plan. `f` plays the server; returns what came out, what was sent, and what it was worth.
     async fn on_plan(name: &str, times: usize, f: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -> (Vec<String>, Vec<(String, Value)>, f64) {
         let sent = Arc::new(Mutex::new(vec![]));
@@ -1142,6 +1308,9 @@ mod tests {
         let (a, b) = (got.recv().await.unwrap(), got.recv().await.unwrap());
         assert!(a["tools"][0]["type"] == "namespace" && a["service_tier"] == "priority" && a.get("previous_response_id").is_none());
         assert_eq!((&b["previous_response_id"], &b["input"][0]["type"]), (&json!("r1"), &json!("function_call_output")));
+        assert!(a["input"][0]["content"].as_array().unwrap().iter().any(|p| p["type"] == "input_image"), "first turn sends the screenshot");
+        assert!(!b["input"][1]["content"].as_array().unwrap().iter().any(|p| p["type"] == "input_image"), "second turn with identical frame deduplicates the screenshot");
+        assert!(b["input"][1]["content"].to_string().contains("unchanged since the last screenshot"));
         // a token that ends while the connection is open: the connection is given up, and a new one can be made
         assert!(vision.told(&json!({"type": "error", "status": 401, "error": {"code": "x"}})).is_ok() && line.number().is_none() && plan.stopped().is_none());
         drop((vision, line));

@@ -14,7 +14,7 @@ session = true                     # keep one conversation going; false: every r
 # quick = true                     # openai: false. Open apps through a text-only request, about 0.5 s faster
 film = true                        # the model may ask what came and went on the screen, after a step or during the last 20 s; kept in memory only, up to 96 MB
 # max_parallel = 3                 # openai: 1. Concurrent requests while the user is speaking
-hedge_ms = 2500                    # send a second request when one shows no activity for this long
+hedge_ms = 8000                    # send a second request when one shows no activity for this long; 0: off
 
 [provider.openai]
 auth = "api_key"                   # api_key | chatgpt: use a ChatGPT plan, after `sayhand login`
@@ -35,10 +35,10 @@ effort = "none"                    # none | low | high | max. Text-only requests
 think = "high"                     # only with live
 small_height = 0                   # 0: the largest size DeepSeek does not scale down (1722x966 for 16:9)
 show_press = true                  # after a click without visible change, attach an enlarged crop of that spot
-ahead = true                       # think about the first step while it is still being decided whether you have said enough, or whether you meant the assistant
+ahead = false                      # think about the first step while it is still being decided whether you have said enough, or whether you meant the assistant
 second_look = true                 # before clicking something narrow, such as an icon, look at an enlarged crop of that spot; about 1 s more
-twice = true                       # send every request twice at the same time and take the quicker answer; costs twice as much
-plain_after_ms = 4000              # no action after this long because it is still thinking: ask again without thinking; that answer may only use mouse and keyboard and draw on the screen, the first one to move counts; 0: off
+twice = false                      # send every request twice at the same time and take the quicker answer; costs twice as much
+plain_after_ms = 0                 # no action after this long because it is still thinking: ask again without thinking; that answer may only use mouse and keyboard and draw on the screen, the first one to move counts; 0: off
 halves = false                     # attach enlarged left and right halves to every request
 keep_tokens = 48000                # the whole conversation is sent every time: more makes every step a little slower, less makes it forget what it has read and read it again
 url = "https://api.deepseek.com"
