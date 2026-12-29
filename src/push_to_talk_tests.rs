@@ -1073,7 +1073,7 @@ async fn small_things_are_looked_at_twice_and_nothing_overtakes_them() {
     assert_eq!(did, first, "in the order in which it wrote them; where the second look fails, the place stays");
     let all: Vec<Value> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
     let (looks, asks): (Vec<_>, Vec<_>) = all.iter().partition(|q| q["tools"][0]["name"] == "point");
-    assert_eq!((looks.len(), asks.len()), (7, 3), "only for what it calls small, stopping early when not_here agrees with the first look");
+    assert_eq!((looks.len(), asks.len()), (9, 3), "only for what it calls small; probe once then fan out remaining votes on mismatch/not_here/error");
     assert!(looks[0]["input"].to_string().contains("要点的是：保存图标") && pictures(looks[0]) == 1 && looks[0]["reasoning"]["effort"] == "none");
     let log = r.written();
     assert!(log.contains("\"second_looks\":[") && log.contains("\"agreed\":true") && log.contains("HTTP 400"), "{log}");

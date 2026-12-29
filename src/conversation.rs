@@ -114,23 +114,28 @@ fn as_kept_screen(message: &mut Value) -> bool {
 #[derive(Clone)]
 enum Kept {
     Plain(Arc<str>),
-    /// A user message with a `Screen now` image: `pruned` omits all images; `with_screen` keeps only the `Screen now` image
-    /// so a subsequent turn with an unchanged screen does not need to re-encode or re-send it.
-    WithScreen { with_screen: Arc<str>, pruned: Arc<str> },
+    /// A user message with a `Screen now` image: `pruned` omits all images; `with_screen` keeps only the latest `Screen now` image
+    /// so an immediately following unchanged turn can reuse it without re-encoding, and older entries drop `with_screen` in `keep()`.
+    WithScreen { with_screen: Option<Arc<str>>, pruned: Arc<str> },
 }
 
 impl Kept {
-    fn from_item(item: &Value) -> Self {
-        let mut pruned = item.clone();
-        as_kept(&mut pruned);
-        let pruned: Arc<str> = pruned.to_string().into();
-        if has_screen_image(item) {
-            let mut with_screen = item.clone();
-            if as_kept_screen(&mut with_screen) {
-                return Self::WithScreen { with_screen: with_screen.to_string().into(), pruned };
+    /// Consumes `item` without an extra clone of large base64 images.
+    fn from_item(mut item: Value) -> Self {
+        if has_screen_image(&item) && as_kept_screen(&mut item) {
+            let with_screen: Arc<str> = item.to_string().into();
+            if let Some(parts) = parts(&mut item) {
+                for part in parts.iter_mut() {
+                    if part["type"] == "input_image" {
+                        *part = json!({"type": "input_text", "text": IMAGE_OMITTED});
+                    }
+                }
             }
+            let pruned: Arc<str> = item.to_string().into();
+            return Self::WithScreen { with_screen: Some(with_screen), pruned };
         }
-        Self::Plain(pruned)
+        as_kept(&mut item);
+        Self::Plain(item.to_string().into())
     }
 
     fn pruned(&self) -> Arc<str> {
@@ -142,7 +147,17 @@ impl Kept {
     fn with_screen(&self) -> Arc<str> {
         match self {
             Self::Plain(s) => s.clone(),
-            Self::WithScreen { with_screen, .. } => with_screen.clone(),
+            Self::WithScreen { with_screen, pruned } => with_screen.clone().unwrap_or_else(|| pruned.clone()),
+        }
+    }
+
+    fn has_live_screen(&self) -> bool {
+        matches!(self, Self::WithScreen { with_screen: Some(_), .. })
+    }
+
+    fn drop_screen(&mut self) {
+        if let Self::WithScreen { with_screen, .. } = self {
+            *with_screen = None;
         }
     }
 }
@@ -373,32 +388,54 @@ impl Line {
             };
             (before, format!("lane-{}", s.turn))
         };
-        let new_items: &[Value] = new.as_ref().and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+        let new_items = match new {
+            Some(Value::Array(v)) => v,
+            _ => vec![],
+        };
         let new_has_screen = new_items.iter().any(has_screen_image);
-        let keep_screen_at = (!new_has_screen).then(|| said.iter().rposition(|k| matches!(k, Kept::WithScreen { .. }))).flatten();
+        let keep_screen_at = (!new_has_screen).then(|| said.iter().rposition(Kept::has_live_screen)).flatten();
         let history = said.iter().enumerate().map(|(i, k)| if Some(i) == keep_screen_at { k.with_screen() } else { k.pruned() });
-        let sent = new_items.iter().map(|i| {
-            let mut i = i.clone();
-            as_sent(&mut i);
-            Arc::<str>::from(i.to_string())
-        });
+        let mut sent = Vec::with_capacity(new_items.len());
+        let mut kept_new = Vec::with_capacity(new_items.len());
+        for mut item in new_items {
+            // Only clone items that carry images and are needed for `as_kept`; plain items can be serialized cleanly.
+            let kept = Kept::from_item(item.clone());
+            as_sent(&mut item);
+            sent.push(Arc::<str>::from(item.to_string()));
+            kept_new.push(kept);
+        }
         // the pictures are put into the request as they are, not read and written again each time
         let rest = body.to_string();
         let whole = history.chain(sent).collect::<Vec<_>>().join(",");
         let whole = format!("{{\"input\":[{whole}],{}", &rest[1..]);
-        said.extend(new_items.iter().map(Kept::from_item));
+        if let Some(last_new_screen) = kept_new.iter().rposition(Kept::has_live_screen) {
+            said.iter_mut().for_each(Kept::drop_screen);
+            for (i, k) in kept_new.iter_mut().enumerate() {
+                if i != last_new_screen {
+                    k.drop_screen();
+                }
+            }
+        }
+        said.extend(kept_new);
         let (http, to, me) = (http.clone(), to.clone(), self.clone());
         tokio::spawn(async move {
+            const MAX_SSE_BUF: usize = 16 << 20;
             let went = async {
                 let r = post(&http, &to, &me.auth.header().await?, whole.into()).await?;
                 if !r.status().is_success() {
                     bail!("HTTP {}: {}", r.status(), r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
                 }
-                let (mut buf, mut stream) = (vec![], r.bytes_stream());
+                let (mut buf, mut pos, mut stream) = (vec![], 0usize, r.bytes_stream());
                 while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                    while let Some(p) = buf.iter().position(|&c| c == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=p).collect();
+                    let chunk = chunk?;
+                    if buf.len() - pos + chunk.len() > MAX_SSE_BUF {
+                        bail!("SSE 响应过大");
+                    }
+                    buf.extend_from_slice(&chunk);
+                    while let Some(rel) = buf[pos..].iter().position(|&c| c == b'\n') {
+                        let end = pos + rel;
+                        let line = &buf[pos..=end];
+                        pos = end + 1;
                         let Some(Ok(v)) = line.strip_prefix(b"data: ").map(serde_json::from_slice::<Value>) else { continue };
                         if v["type"] == "response.completed" {
                             me.keep(number, &v["response"], std::mem::take(&mut said));
@@ -407,6 +444,10 @@ impl Line {
                         if tx.send(v).is_err() {
                             return Ok(());
                         }
+                    }
+                    if pos > 0 && (pos > 4096 || pos == buf.len()) {
+                        buf.drain(..pos);
+                        pos = 0;
                     }
                 }
                 anyhow::Ok(())
@@ -422,6 +463,12 @@ impl Line {
     /// led to an earlier step.
     fn keep(&self, number: u64, answer: &Value, mut said: Vec<Kept>) {
         let Some(id) = answer["id"].as_str() else { return };
+        let keep_at = said.iter().rposition(Kept::has_live_screen);
+        for (i, k) in said.iter_mut().enumerate() {
+            if Some(i) != keep_at {
+                k.drop_screen();
+            }
+        }
         said.extend(answer["output"].as_array().into_iter().flatten().map(|i| Kept::Plain(i.to_string().into())));
         let mut s = self.state.lock().unwrap();
         if s.number == number {
@@ -615,7 +662,7 @@ pub mod tests {
         assert!(parts.iter().any(|p| p["text"] == "点一下保存"), "user text history stays intact");
         assert_eq!(parts.iter().filter(|p| p["text"] == IMAGE_OMITTED).count(), 3, "back, zoom, and screen images replaced by compact placeholders");
 
-        let kept = Kept::from_item(&msg);
+        let kept = Kept::from_item(msg);
         let with_screen: Value = serde_json::from_str(&kept.with_screen()).unwrap();
         let ws_parts = with_screen["content"].as_array().unwrap();
         let imgs: Vec<&str> = ws_parts.iter().filter(|p| p["type"] == "input_image").filter_map(|p| p["image_url"].as_str()).collect();

@@ -288,18 +288,20 @@ impl Plan {
         *self.stop.lock().unwrap() = None;
     }
 
-    /// The same request in the form the plan takes: no plain text as input, functions only in a group, `priority` for the fast tier.
+    /// The same request in the form the plan takes: no plain text as input, no `max_output_tokens`, functions only in a group, `priority` for the fast tier.
     /// Err: nothing more is to be sent, and why.
     pub fn fit(&self, body: &mut Value) -> Result<()> {
         if let Some(why) = self.stopped() {
             bail!(why);
         }
         let b = body.as_object_mut().context("请求格式错误")?;
-        if let Some(text) = b["input"].as_str() {
-            b["input"] = json!([{"role": "user", "content": text}]);
+        if let Some(text) = b.get("input").and_then(Value::as_str).map(String::from) {
+            b.insert("input".into(), json!([{"role": "user", "content": text}]));
         }
-        let all = b["tools"].take();
-        b["tools"] = json!([{"type": "namespace", "name": "pc", "description": "Everything you can do on the user's PC.", "tools": all}]);
+        b.remove("max_output_tokens");
+        if let Some(all) = b.remove("tools") {
+            b.insert("tools".into(), json!([{"type": "namespace", "name": "pc", "description": "Everything you can do on the user's PC.", "tools": all}]));
+        }
         let fast = b.remove("service_tier").is_some_and(|t| t == "fast" || t == "priority");
         if fast && !self.plain.load(Relaxed) {
             b.insert("service_tier".into(), json!("priority"));

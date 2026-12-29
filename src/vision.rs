@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
-use futures_util::stream::FuturesOrdered;
+use futures_util::stream::{FuturesOrdered, FuturesUnordered};
 use reqwest::header::AUTHORIZATION;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -163,8 +163,8 @@ enum ImageKind {
 
 fn image_detail(kind: ImageKind) -> &'static str {
     match kind {
-        ImageKind::Zoom | ImageKind::Screen { sharp: true } => "high",
-        ImageKind::Screen { sharp: false } | ImageKind::Film => "auto",
+        ImageKind::Zoom | ImageKind::Screen { .. } => "high",
+        ImageKind::Film => "auto",
         ImageKind::History => "low",
     }
 }
@@ -233,9 +233,12 @@ pub struct Vision {
     pub line: Option<Line>,
 }
 
+/// Upper bound on the SSE line buffer to prevent unbounded memory growth on malformed streams.
+const MAX_SSE_BUF: usize = 16 << 20;
+
 /// Where the pieces of an answer come from.
 enum Pieces {
-    Http { buf: Vec<u8>, stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> },
+    Http { buf: Vec<u8>, pos: usize, stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> },
     Line(Answer),
 }
 
@@ -244,15 +247,31 @@ impl Pieces {
     async fn next(&mut self) -> Result<Option<Value>> {
         match self {
             Self::Line(a) => Ok(Some(a.events.recv().await.context("连接已断开")?)),
-            Self::Http { buf, stream } => loop {
-                while let Some(p) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=p).collect();
+            Self::Http { buf, pos, stream } => loop {
+                while let Some(rel) = buf[*pos..].iter().position(|&b| b == b'\n') {
+                    let end = *pos + rel;
+                    let line = &buf[*pos..=end];
+                    *pos = end + 1;
                     if let Some(Ok(v)) = line.strip_prefix(b"data: ").map(serde_json::from_slice::<Value>) {
+                        if *pos > 4096 || *pos == buf.len() {
+                            buf.drain(..*pos);
+                            *pos = 0;
+                        }
                         return Ok(Some(v));
                     }
                 }
+                if *pos > 0 && (*pos > 4096 || buf.len() > MAX_SSE_BUF / 2) {
+                    buf.drain(..*pos);
+                    *pos = 0;
+                }
                 match stream.next().await {
-                    Some(chunk) => buf.extend_from_slice(&chunk?),
+                    Some(chunk) => {
+                        let chunk = chunk?;
+                        if buf.len() - *pos + chunk.len() > MAX_SSE_BUF {
+                            bail!("SSE 响应过大");
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
                     None => return Ok(None),
                 }
             },
@@ -546,7 +565,12 @@ impl Vision {
             let sharp = m.small_height == 0 || a.size.1 > m.small_height;
             content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), url, ImageKind::Screen { sharp }));
         } else if see.unchanged {
-            content.push(json!({"type": "input_text", "text": format!("Screen now, {}x{} pixels: unchanged since the last screenshot.", a.size.0, a.size.1)}));
+            let text = if see.views.is_empty() {
+                format!("Screen now, {}x{} pixels: unchanged since the last screenshot.", a.size.0, a.size.1)
+            } else {
+                format!("Screen now, {}x{} pixels: unchanged since the earlier full-screen screenshot above (crops above refer to that screenshot).", a.size.0, a.size.1)
+            };
+            content.push(json!({"type": "input_text", "text": text}));
         }
         input.push(json!({"role": "user", "content": content}));
         set("instructions", json!(self.prompts.main(self.case)));
@@ -567,9 +591,12 @@ impl Vision {
 
     /// How probable it is that the last line somebody near the computer has said is meant for us. `before`: the lines before it.
     pub async fn meant(&self, before: &str, last: &str, hold: Hold) -> Result<f64, String> {
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
+        let mut body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
             "instructions": self.prompts.note("meant", &[]), "input": format!("{before}最后一行：{last}")});
         let ask = async {
+            if let Some(p) = self.auth.plan() {
+                p.fit(&mut body)?;
+            }
             // the strict address is for functions, and what it may not like here would count against it everywhere
             let usual = Provider { loose: Arc::new(AtomicBool::new(true)), ..self.provider.clone() };
             let r: Value = self.send_by(&usual, body).await?.json().await?;
@@ -581,8 +608,11 @@ impl Vision {
 
     /// Whether somebody who has said so much, and is still talking, can be helped already.
     pub async fn clear(&self, words: &str, hold: Hold) -> Result<bool, String> {
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "instructions": self.prompts.note("clear", &[]), "input": format!("听到的：{words}")});
+        let mut body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "instructions": self.prompts.note("clear", &[]), "input": format!("听到的：{words}")});
         let ask = async {
+            if let Some(p) = self.auth.plan() {
+                p.fit(&mut body)?;
+            }
             let r: Value = self.send(body).await?.json().await?;
             hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "clear": true, "usage": r["usage"]}));
             let said = r["output"].as_array().into_iter().flatten().filter_map(|o| o["content"].as_array()).flatten().filter_map(|c| c["text"].as_str()).collect::<String>();
@@ -612,7 +642,7 @@ impl Vision {
         if let Some(p) = self.auth.plan() {
             p.fit(&mut body)?;
         }
-        let mut pieces = Pieces::Http { buf: vec![], stream: Box::pin(self.send(body).await?.bytes_stream()) };
+        let mut pieces = Pieces::Http { buf: vec![], pos: 0, stream: Box::pin(self.send(body).await?.bytes_stream()) };
         let mut change = None;
         while let Some(e) = pieces.next().await? {
             match e["type"].as_str().unwrap_or("") {
@@ -643,8 +673,11 @@ impl Vision {
         let p = &self.prompts;
         let content = json!([{"type": "input_text", "text": p.tool("second_look_target").replace("{target}", what)}, {"type": "input_text", "text": format!("{w}x{h} pixels:")},
             {"type": "input_image", "image_url": picture, "detail": image_detail(ImageKind::Zoom)}]);
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
+        let mut body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
             "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]});
+        if let Some(plan) = self.auth.plan() {
+            plan.fit(&mut body)?;
+        }
         let r: Value = self.send(body).await?.json().await?;
         hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "second_look": true, "usage": r["usage"]}));
         let call = r["output"].as_array().into_iter().flatten().find(|o| o["type"] == "function_call" && o["name"] == "point");
@@ -669,23 +702,50 @@ impl Vision {
                     return false;
                 }
             };
-            for h in holds {
-                let to = match self.find(&picture, near.size, &target.what, h).await {
-                    Ok(Some(p)) => whole.on_whole(&near, p),
-                    Ok(None) => at,
+            let mut holds = holds.into_iter();
+            let mut not_here = 0usize;
+            let mut check = |r: Result<Option<(f64, f64)>>, said: &mut Vec<(i32, i32)>, trouble: &mut Vec<String>, not_here: &mut usize| -> Option<bool> {
+                match r {
+                    Ok(Some(p)) => {
+                        let to = whole.on_whole(&near, p);
+                        said.push(to);
+                        if near_by(to, at) {
+                            *said = vec![to];
+                            return Some(true);
+                        }
+                        if let Some(o) = said[..said.len() - 1].iter().find(|o| near_by(**o, to)) {
+                            *said = vec![((o.0 + to.0) / 2, (o.1 + to.1) / 2)];
+                            return Some(true);
+                        }
+                        None
+                    }
+                    Ok(None) => {
+                        *not_here += 1;
+                        if *not_here >= 2 {
+                            *said = vec![at];
+                            return Some(true);
+                        }
+                        None
+                    }
                     Err(e) => {
                         trouble.push(self.auth.redact(&format!("{e:#}")));
-                        continue;
+                        None
                     }
-                };
-                said.push(to);
-                if near_by(to, at) {
-                    said = vec![to];
-                    return true;
                 }
-                if let Some(o) = said[..said.len() - 1].iter().find(|o| near_by(**o, to)) {
-                    said = vec![((o.0 + to.0) / 2, (o.1 + to.1) / 2)];
-                    return true;
+            };
+            // Fast path: probe once first; if it agrees with the initial point, cancel unused holds without spending them.
+            if let Some(first) = holds.next() {
+                let r = self.find(&picture, near.size, &target.what, first).await;
+                if let Some(done) = check(r, &mut said, &mut trouble, &mut not_here) {
+                    holds.for_each(Hold::cancel);
+                    return done;
+                }
+            }
+            // On disagreement, `not_here`, or error, fan out the remaining votes concurrently to cap tail latency at 2x RTT.
+            let mut rest: FuturesUnordered<_> = holds.map(|h| self.find(&picture, near.size, &target.what, h)).collect();
+            while let Some(r) = rest.next().await {
+                if let Some(done) = check(r, &mut said, &mut trouble, &mut not_here) {
+                    return done;
                 }
             }
             false
@@ -693,7 +753,7 @@ impl Vision {
         let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
         // if no two of them agree, the one closest to the first look
         let to = said.iter().copied().min_by_key(|p: &(i32, i32)| (p.0 - at.0).abs() + (p.1 - at.1).abs()).unwrap_or(at);
-        looked.lock().unwrap().push(json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble}));
+        looked.lock().unwrap_or_else(|e| e.into_inner()).push(json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble}));
         ModelEv::Call { action: action.with_points(|_| to), call, target: Some(target) }
     }
 
@@ -707,7 +767,7 @@ impl Vision {
                 () = tokio::time::sleep(BEAT) => on(*size, ModelEv::Coming),
             }
         }
-        let looked = std::mem::take(&mut *looked.lock().unwrap());
+        let looked = std::mem::take(&mut *looked.lock().unwrap_or_else(|e| e.into_inner()));
         if let Ok(ModelEv::End { usage, .. }) = &mut end
             && !looked.is_empty()
         {
@@ -726,11 +786,11 @@ impl Vision {
         *size = a.size;
         let whole = a.size;
         let twice = frame.clone().filter(|_| self.provider.second_look).map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale }, f));
-        let frame_fp = frame.as_deref().filter(|_| a.link.is_some() && self.line.is_some()).map(|f| frame_fingerprint(f, whole));
-        let unchanged = frame_fp.is_some_and(|fp| {
-            a.link.as_ref().and_then(|l| l.from.as_ref().map(|p| (l.conn, p.response.as_str()))).zip(self.line.as_ref()).is_some_and(|((conn, resp), line)| line.frame_matches(conn, resp, fp))
-        });
-        let see = tokio::task::spawn_blocking(move || {
+        let prev = a.link.as_ref().and_then(|l| l.from.as_ref().map(|p| (l.conn, p.response.clone()))).zip(self.line.clone());
+        let want_fp = a.link.is_some() && self.line.is_some();
+        let (see, frame_fp) = tokio::task::spawn_blocking(move || {
+            let frame_fp = frame.as_deref().filter(|_| want_fp).map(|f| frame_fingerprint(f, whole));
+            let unchanged = frame_fp.is_some_and(|fp| prev.as_ref().is_some_and(|((conn, resp), line)| line.frame_matches(*conn, resp, fp)));
             let mut see = Pictures { unchanged, back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
             if let Some(f) = frame {
                 if !unchanged {
@@ -742,7 +802,7 @@ impl Vision {
                 let picture = (!s.px.is_empty()).then(|| s.jpeg(quality).map(|j| url(&j))).transpose()?;
                 anyhow::Ok((s.text, picture))
             }).transpose()?;
-            anyhow::Ok(see)
+            anyhow::Ok((see, frame_fp))
         })
         .await??;
         let kb = see.now.iter().chain(see.views.iter().map(|v| &v.1)).chain(see.film.iter().filter_map(|f| f.1.as_ref())).map(|u| u.len()).sum::<usize>() / 1024;
@@ -761,7 +821,7 @@ impl Vision {
                 let resp = tokio::time::timeout(silent, self.send(body)).await.context("请求超时")??;
                 server = resp.headers().get("openai-processing-ms").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
                 headers = Some(t0.elapsed().as_millis() as u64);
-                Pieces::Http { buf: vec![], stream: Box::pin(resp.bytes_stream()) }
+                Pieces::Http { buf: vec![], pos: 0, stream: Box::pin(resp.bytes_stream()) }
             }
         };
 
@@ -833,7 +893,7 @@ impl Vision {
                         };
                         match (e, twice.as_ref().filter(|_| small)) {
                             (ModelEv::Call { action, call, target: Some(t) }, Some((whole, f)))
-                                if let Some(h) = hold.as_ref().map(|h| (0..VOTES).filter_map(|_| h.another(&self.provider.model, "", 0)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
+                                if let Some(h) = hold.as_ref().map(|h| (0..VOTES).filter_map(|_| h.another(&self.provider.model, "", 1)).collect::<Vec<_>>()).filter(|h| !h.is_empty()) =>
                             {
                                 later.push_back(Box::pin(self.clone().look_twice(*whole, f.clone(), action, call, t, h, looked.clone())));
                             }
@@ -1077,7 +1137,7 @@ mod tests {
     fn image_detail_varies_by_image_kind_and_avoids_hardcoded_original() {
         assert_eq!(image_detail(ImageKind::Zoom), "high");
         assert_eq!(image_detail(ImageKind::Screen { sharp: true }), "high");
-        assert_eq!(image_detail(ImageKind::Screen { sharp: false }), "auto");
+        assert_eq!(image_detail(ImageKind::Screen { sharp: false }), "high");
         assert_eq!(image_detail(ImageKind::Film), "auto");
         assert_eq!(image_detail(ImageKind::History), "low");
 
@@ -1090,11 +1150,11 @@ mod tests {
             views: vec![(view, "data:image/jpeg;base64,ZOOM".into())],
             film: Some(("The place you wanted to watch:".into(), Some("data:image/jpeg;base64,FILM".into()))),
         };
-        // Overview screen (height <= small_height = 600) uses "auto"; back uses "low"; zoom uses "high"; film uses "auto"
+        // Full-screen frames (both overview and sharp) use "high" for click precision; back uses "low"; zoom uses "high"; film uses "auto"
         let overview_ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(1067, 600, 9))), size: (1067, 600), ..Ask::quick("看看".into(), (false, false)) };
         let body = vision.body(&overview_ask, &see);
         let details: Vec<&str> = body["input"][0]["content"].as_array().unwrap().iter().filter(|p| p["type"] == "input_image").filter_map(|p| p["detail"].as_str()).collect();
-        assert_eq!(details, ["low", "high", "auto", "auto"]);
+        assert_eq!(details, ["low", "high", "auto", "high"]);
         assert!(!body.to_string().contains("\"original\""));
 
         // Sharp full-resolution screen (height > small_height = 600) uses "high"
@@ -1255,5 +1315,48 @@ mod tests {
         assert!(vision.told(&json!({"type": "error", "status": 401, "error": {"code": "x"}})).is_ok() && line.number().is_none() && plan.stopped().is_none());
         drop((vision, line));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn meant_clear_and_find_fit_requests_for_the_plan() {
+        let sent = Arc::new(Mutex::new(vec![]));
+        let s = sent.clone();
+        let url = server(move |r| {
+            let (_, body) = r.split_once("\r\n\r\n").unwrap();
+            let v: Value = serde_json::from_str(body).unwrap();
+            let mut all = s.lock().unwrap();
+            let n = all.len();
+            all.push(v);
+            match n {
+                0 => (200, json!({"output": [{"content": [{"text": "是"}]}], "usage": {"input_tokens": 10, "output_tokens": 1}}).to_string()),
+                1 => (200, json!({"output": [{"content": [{"text": "能"}]}], "usage": {"input_tokens": 10, "output_tokens": 1}}).to_string()),
+                _ => (200, json!({"output": [{"type": "function_call", "name": "point", "arguments": r#"{"x":12,"y":34}"#}], "usage": {"input_tokens": 10, "output_tokens": 1}}).to_string()),
+            }
+        })
+        .await;
+        let (plan, dir) = signed_in("plan-aux", 3600, "");
+        let provider = Provider { url, ..Provider::default() };
+        let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), provider.price.clone()).unwrap().on_plan(true);
+        let vision = Vision { http: client().unwrap(), auth: Auth::Plan(plan), provider, quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
+
+        let p_yes = vision.meant("前面：", "帮我打开设置", ledger.hold("gpt-6.1-terra", "fast", 0).unwrap()).await.unwrap();
+        assert_eq!(p_yes, 1.0);
+        let can = vision.clear("打开记事本", ledger.hold("gpt-6.1-terra", "fast", 0).unwrap()).await.unwrap();
+        assert!(can);
+        let pt = vision.find("data:image/jpeg;base64,", (100, 100), "确定按钮", ledger.hold("gpt-6.1-terra", "fast", 1).unwrap()).await.unwrap();
+        assert_eq!(pt, Some((12.0, 34.0)));
+
+        let all = std::mem::take(&mut *sent.lock().unwrap());
+        assert_eq!(all.len(), 3);
+        // meant & clear: input converted to array, max_output_tokens removed, no bogus tools added
+        for b in [&all[0], &all[1]] {
+            assert!(b["input"].is_array() && b["input"][0]["role"] == "user" && b["input"][0]["content"].is_string(), "{b}");
+            assert!(b.get("max_output_tokens").is_none(), "{b}");
+            assert!(b.get("tools").is_none(), "{b}");
+        }
+        // find: tools wrapped in namespace, input stays array, no max_output_tokens
+        assert_eq!((&all[2]["tools"][0]["type"], all[2]["tools"].as_array().unwrap().len()), (&json!("namespace"), 1));
+        assert!(all[2]["tools"][0]["tools"].is_array() && all[2].get("max_output_tokens").is_none() && all[2]["input"].is_array());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

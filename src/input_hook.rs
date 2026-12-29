@@ -244,7 +244,8 @@ impl Core {
             }
             Mouse::Button(b, true) => {
                 // while the pointer is on loan the user's mouse is where it was borrowed
-                let hand = self.lease.home().unwrap_or(at);
+                let loaned = self.lease.home();
+                let hand = loaned.unwrap_or(at);
                 if b <= 1 && let Some(p) = self.stop.at(hand.0, hand.1) {
                     if p == Press::Field {
                         return (None, Verdict::default());
@@ -259,7 +260,7 @@ impl Core {
                     };
                     return (Some(ev), Verdict { hide: true, warp: None });
                 }
-                if b == 0 && self.lease.home().is_none()
+                if b == 0 && loaned.is_none()
                     && let Some(id) = self.marks.button_at(at.0, at.1)
                 {
                     self.hidden |= 1;
@@ -377,7 +378,7 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
     std::thread::spawn(move || unsafe {
         let sink = move |ev| {
             if matches!(ev, GuardEv::Takeover(_) | GuardEv::Stop | GuardEv::Halt | GuardEv::Front(Press::Ball)) {
-                generation.fetch_add(1, Ordering::Relaxed);
+                generation.fetch_add(1, Ordering::Release);
             }
             on(ev)
         };

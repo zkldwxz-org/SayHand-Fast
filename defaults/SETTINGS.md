@@ -78,7 +78,7 @@ DeepSeek only:
 - `show_press` (true): after a click that changed nothing, attach an enlarged picture of that spot.
 - `ahead` (false): think about the first step while it is still being decided whether the user has said enough.
 - `second_look` (true): look at an enlarged picture before clicking something narrow, such as an icon; about 1 s more.
-- `twice` (false): send every request with a screenshot twice at the same time and take the quicker answer, at about twice the cost.
+- `twice` (false): send every request with a screenshot twice at the same time and take the quicker answer, at about twice the cost. Also disables the automatic re-ask after a screen finishes settling (`ask_afresh`).
 - `plain_after_ms` (0): if nothing has happened after so long, ask again without thinking. 0 turns it off.
 - `halves` (false): attach enlarged left and right halves of the screen every time.
 

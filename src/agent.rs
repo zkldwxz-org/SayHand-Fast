@@ -772,6 +772,8 @@ pub struct Agent {
     pub store: Arc<FrameStore>,
     pages: Arc<Pages>,
     pub generation: Arc<AtomicU64>,
+    /// The latest generation this event loop has synchronized with, so `claim()` does not adopt a hook-bumped post-takeover generation before `on_guard` handles it.
+    seen_gen: u64,
     pub jobs: std::sync::mpsc::Sender<Job>,
     pub tx: mpsc::UnboundedSender<Ev>,
     pub opts: Opts,
@@ -922,6 +924,7 @@ impl Agent {
         let practice = !opts.execute && opts.sim.is_none();
         let news = tx.clone();
         let tracker = Tracker::start(store.clone(), ink.watch.clone(), move |n| news.send(Ev::Track(n)).is_ok());
+        let seen_gen = generation.load(Ordering::Acquire);
         Self {
             practice,
             view,
@@ -934,6 +937,7 @@ impl Agent {
             store,
             pages,
             generation,
+            seen_gen,
             jobs,
             tx,
             opts,
@@ -2380,8 +2384,8 @@ impl Agent {
         }
         self.flights.retain(|&k, _| k == id);
         self.halted = false;
-        // whatever is given up is given up with a new number, so what is held down for the next answer stays down
-        let generation = self.generation.load(Ordering::Relaxed);
+        // use the generation already seen by this event loop, not a hook-bumped post-takeover generation still queued in `Ev::Guard`
+        let generation = self.seen_gen;
         self.dirty = false;
         let (seen, front) = (basis.clone(), basis.foreground);
         self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false });
@@ -3250,7 +3254,7 @@ impl Agent {
         let news = format!("{}（{result}）", st.label);
         self.tell(&news);
         // the rest is only given up if this step could not be done at all, or the user has something else in mind by now
-        let going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Relaxed) == a.generation;
+        let going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Acquire) == a.generation;
         if !going && !a.queue.is_empty() {
             self.leave_out(a.flight, std::mem::take(&mut a.queue), matches!(o.kind, Kind::Done { .. } | Kind::Aborted { .. }));
         }
@@ -3310,9 +3314,25 @@ impl Agent {
         self.ask(why);
     }
 
+    /// Advance `generation` from the event loop while keeping `seen_gen` aligned with any unconsumed hook bumps.
+    fn bump_generation(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.seen_gen += 1;
+    }
+
+    /// Consume one generation bump already performed by the input hook thread for an arriving guard event.
+    fn sync_hook_generation(&mut self) -> bool {
+        if self.seen_gen < self.generation.load(Ordering::Acquire) {
+            self.seen_gen += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Cancel everything that was decided so far, keep the task.
     fn interrupt(&mut self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.bump_generation();
         self.drop_flights(|_| true);
         (self.dirty, self.look, self.held, self.put_off) = (false, None, None, None);
         if let Some(id) = self.marking.take().and_then(|m| m.open) {
@@ -3463,6 +3483,7 @@ impl Agent {
             GuardEv::Front(_) => {}
             GuardEv::Again => self.try_again(),
             GuardEv::Stop => {
+                self.sync_hook_generation();
                 self.talks.clear();
                 self.stop_task(HOTKEY_STOP);
                 self.ink.post(Cmd::Erase { which: annotate::Which::All });
@@ -3470,6 +3491,7 @@ impl Agent {
                 say!("■ 已停止");
             }
             GuardEv::Halt => {
+                self.sync_hook_generation();
                 self.talks.clear();
                 self.stop_task(PRESSED_STOP);
                 // the end of a sentence that was still on its way does not start anything again
@@ -3477,13 +3499,16 @@ impl Agent {
                 say!("■ 已停止");
             }
             GuardEv::Takeover(touch) => {
+                let hook_bumped = self.sync_hook_generation();
                 self.touch = Instant::now();
                 let going = !self.task.steps.is_empty() && self.task.finished.is_none() && !self.task.resting;
                 // before the first step there is nothing to stop: the user may click where the command is meant to go
                 let busy = self.acting.is_some() && self.marking.is_none() || going;
                 if busy && self.paused.is_none() && self.confirm.is_none() {
                     // the executor stops; drawing and writing may go on, as they are in nobody's way
-                    self.generation.fetch_add(1, Ordering::Relaxed);
+                    if !hook_bumped {
+                        self.bump_generation();
+                    }
                     self.acting.take_if(|a| a.running.is_none() && self.marking.is_none());
                     self.drop_flights(|f| f.quick || f.used);
                     self.dirty = false;
