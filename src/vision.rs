@@ -514,9 +514,12 @@ impl Vision {
 
     /// How probable it is that the last line somebody near the computer has said is meant for us. `before`: the lines before it.
     pub async fn meant(&self, before: &str, last: &str, hold: Hold) -> Result<f64, String> {
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
+        let mut body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
             "instructions": self.prompts.note("meant", &[]), "input": format!("{before}最后一行：{last}")});
         let ask = async {
+            if let Some(p) = self.auth.plan() {
+                p.fit(&mut body)?;
+            }
             // the strict address is for functions, and what it may not like here would count against it everywhere
             let usual = Provider { loose: Arc::new(AtomicBool::new(true)), ..self.provider.clone() };
             let r: Value = self.send_by(&usual, body).await?.json().await?;
@@ -528,8 +531,11 @@ impl Vision {
 
     /// Whether somebody who has said so much, and is still talking, can be helped already.
     pub async fn clear(&self, words: &str, hold: Hold) -> Result<bool, String> {
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "instructions": self.prompts.note("clear", &[]), "input": format!("听到的：{words}")});
+        let mut body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "instructions": self.prompts.note("clear", &[]), "input": format!("听到的：{words}")});
         let ask = async {
+            if let Some(p) = self.auth.plan() {
+                p.fit(&mut body)?;
+            }
             let r: Value = self.send(body).await?.json().await?;
             hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "clear": true, "usage": r["usage"]}));
             let said = r["output"].as_array().into_iter().flatten().filter_map(|o| o["content"].as_array()).flatten().filter_map(|c| c["text"].as_str()).collect::<String>();
@@ -590,8 +596,11 @@ impl Vision {
         let p = &self.prompts;
         let content = json!([{"type": "input_text", "text": p.tool("second_look_target").replace("{target}", what)}, {"type": "input_text", "text": format!("{w}x{h} pixels:")},
             {"type": "input_image", "image_url": picture, "detail": "original"}]);
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
+        let mut body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "tool_choice": "required", "instructions": p.tool("second_look"),
             "tools": second_look_tools(p), "input": [{"role": "user", "content": content}]});
+        if let Some(plan) = self.auth.plan() {
+            plan.fit(&mut body)?;
+        }
         let r: Value = self.send(body).await?.json().await?;
         hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "second_look": true, "usage": r["usage"]}));
         let call = r["output"].as_array().into_iter().flatten().find(|o| o["type"] == "function_call" && o["name"] == "point");
@@ -641,7 +650,7 @@ impl Vision {
         let agreed = tokio::time::timeout(SECOND_LOOK, asking).await;
         // if no two of them agree, the one closest to the first look
         let to = said.iter().copied().min_by_key(|p: &(i32, i32)| (p.0 - at.0).abs() + (p.1 - at.1).abs()).unwrap_or(at);
-        looked.lock().unwrap().push(json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble}));
+        looked.lock().unwrap_or_else(|e| e.into_inner()).push(json!({"ms": t0.elapsed().as_millis() as u64, "moved": [to.0 - at.0, to.1 - at.1], "agreed": agreed.ok(), "trouble": trouble}));
         ModelEv::Call { action: action.with_points(|_| to), call, target: Some(target) }
     }
 
@@ -655,7 +664,7 @@ impl Vision {
                 () = tokio::time::sleep(BEAT) => on(*size, ModelEv::Coming),
             }
         }
-        let looked = std::mem::take(&mut *looked.lock().unwrap());
+        let looked = std::mem::take(&mut *looked.lock().unwrap_or_else(|e| e.into_inner()));
         if let Ok(ModelEv::End { usage, .. }) = &mut end
             && !looked.is_empty()
         {
@@ -1137,5 +1146,48 @@ mod tests {
         assert!(vision.told(&json!({"type": "error", "status": 401, "error": {"code": "x"}})).is_ok() && line.number().is_none() && plan.stopped().is_none());
         drop((vision, line));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn meant_clear_and_find_fit_requests_for_the_plan() {
+        let sent = Arc::new(Mutex::new(vec![]));
+        let s = sent.clone();
+        let url = server(move |r| {
+            let (_, body) = r.split_once("\r\n\r\n").unwrap();
+            let v: Value = serde_json::from_str(body).unwrap();
+            let mut all = s.lock().unwrap();
+            let n = all.len();
+            all.push(v);
+            match n {
+                0 => (200, json!({"output": [{"content": [{"text": "是"}]}], "usage": {"input_tokens": 10, "output_tokens": 1}}).to_string()),
+                1 => (200, json!({"output": [{"content": [{"text": "能"}]}], "usage": {"input_tokens": 10, "output_tokens": 1}}).to_string()),
+                _ => (200, json!({"output": [{"type": "function_call", "name": "point", "arguments": r#"{"x":12,"y":34}"#}], "usage": {"input_tokens": 10, "output_tokens": 1}}).to_string()),
+            }
+        })
+        .await;
+        let (plan, dir) = signed_in("plan-aux", 3600, "");
+        let provider = Provider { url, ..Provider::default() };
+        let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), provider.price.clone()).unwrap().on_plan(true);
+        let vision = Vision { http: client().unwrap(), auth: Auth::Plan(plan), provider, quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
+
+        let p_yes = vision.meant("前面：", "帮我打开设置", ledger.hold("gpt-6.1-terra", "fast", 0).unwrap()).await.unwrap();
+        assert_eq!(p_yes, 1.0);
+        let can = vision.clear("打开记事本", ledger.hold("gpt-6.1-terra", "fast", 0).unwrap()).await.unwrap();
+        assert!(can);
+        let pt = vision.find("data:image/jpeg;base64,", (100, 100), "确定按钮", ledger.hold("gpt-6.1-terra", "fast", 1).unwrap()).await.unwrap();
+        assert_eq!(pt, Some((12.0, 34.0)));
+
+        let all = std::mem::take(&mut *sent.lock().unwrap());
+        assert_eq!(all.len(), 3);
+        // meant & clear: input converted to array, max_output_tokens removed, no bogus tools added
+        for b in [&all[0], &all[1]] {
+            assert!(b["input"].is_array() && b["input"][0]["role"] == "user" && b["input"][0]["content"].is_string(), "{b}");
+            assert!(b.get("max_output_tokens").is_none(), "{b}");
+            assert!(b.get("tools").is_none(), "{b}");
+        }
+        // find: tools wrapped in namespace, input stays array, no max_output_tokens
+        assert_eq!((&all[2]["tools"][0]["type"], all[2]["tools"].as_array().unwrap().len()), (&json!("namespace"), 1));
+        assert!(all[2]["tools"][0]["tools"].is_array() && all[2].get("max_output_tokens").is_none() && all[2]["input"].is_array());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

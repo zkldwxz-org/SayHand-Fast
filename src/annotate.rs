@@ -1522,16 +1522,16 @@ pub struct Watch(Arc<Shared>);
 
 impl Watch {
     pub fn seen(&self) -> Seen {
-        self.0.seen.lock().unwrap().clone()
+        self.0.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn rev(&self) -> u64 {
-        self.0.seen.lock().unwrap().rev
+        self.0.seen.lock().unwrap_or_else(|e| e.into_inner()).rev
     }
 
     /// Our own text or filled shape over a point: a click there would hit something the model cannot see.
     pub fn cover_at(&self, x: i32, y: i32) -> Option<String> {
-        self.0.seen.lock().unwrap().covers.iter().rev().find(|(_, r)| holds(r, (x as f32, y as f32))).map(|(id, _)| id.clone())
+        self.0.seen.lock().unwrap_or_else(|e| e.into_inner()).covers.iter().rev().find(|(_, r)| holds(r, (x as f32, y as f32))).map(|(id, _)| id.clone())
     }
 
     /// The user moved the mouse. Called inside the mouse hook, so it only takes a note; the drawing thread does the rest.
@@ -1548,7 +1548,7 @@ impl Watch {
 
     /// The text whose closing button is at this point.
     pub fn button_at(&self, x: i32, y: i32) -> Option<String> {
-        self.0.button.lock().unwrap().as_ref().filter(|(_, r)| holds(r, (x as f32, y as f32))).map(|(id, _)| id.clone())
+        self.0.button.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(_, r)| holds(r, (x as f32, y as f32))).map(|(id, _)| id.clone())
     }
 }
 

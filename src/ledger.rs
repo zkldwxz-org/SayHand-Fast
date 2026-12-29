@@ -54,10 +54,10 @@ fn tier_factor(tier: &str) -> f64 {
 pub fn token_cost(model: &str, own: &Price, tier: &str, usage: &Value) -> f64 {
     let n = |v: &Value| v.as_f64().unwrap_or(0.0);
     let d = &usage["input_tokens_details"];
-    let (cached, write) = (n(&d["cached_tokens"]), n(&d["cache_write_tokens"]));
+    let (cached, write) = (n(&d["cached_tokens"]).max(0.0), n(&d["cache_write_tokens"]).max(0.0));
     let p = price(model, own);
-    let plain = n(&usage["input_tokens"]) - cached - write;
-    (plain * p[0] + cached * p[1] + write * p[2] + n(&usage["output_tokens"]) * p[3]) / 1e6 * tier_factor(tier)
+    let plain = (n(&usage["input_tokens"]).max(0.0) - cached - write).max(0.0);
+    (plain * p[0] + cached * p[1] + write * p[2] + n(&usage["output_tokens"]).max(0.0) * p[3]) / 1e6 * tier_factor(tier)
 }
 
 /// About 3700 input tokens with a screenshot, 500 without; used until the real usage arrives.
@@ -80,6 +80,15 @@ struct Inner {
     by: HashMap<String, f64>,
     /// What this run's requests on the ChatGPT plan would have cost with an API key.
     worth: f64,
+}
+
+impl Inner {
+    fn rollover(&mut self, day: String) {
+        if self.day != day {
+            self.day = day;
+            self.today = 0.0;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -152,13 +161,13 @@ impl Ledger {
         self
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn charge(&self, kind: &str, usd: f64, info: Value) {
-        let mut i = self.inner.lock().unwrap();
-        let day = today();
-        if i.day != day {
-            i.day = day;
-            i.today = 0.0;
-        }
+        let mut i = self.lock();
+        i.rollover(today());
         i.total += usd;
         i.today += usd;
         i.run += usd;
@@ -171,7 +180,8 @@ impl Ledger {
     /// Reserve money for a request that is about to start. None means a limit is reached.
     pub fn hold(&self, model: &str, tier: &str, images: usize) -> Option<Hold> {
         let est = if self.plan { 0.0 } else { estimate(model, &self.price, tier, images) };
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.lock();
+        i.rollover(today());
         let over = |limit: f64, spent: f64| limit > 0.0 && spent + i.held + est > limit;
         if over(self.budget.daily_usd, i.today) || over(self.budget.total_usd, i.total) {
             return None;
@@ -182,24 +192,26 @@ impl Ledger {
     }
 
     pub fn exhausted(&self) -> bool {
-        let i = self.inner.lock().unwrap();
+        let mut i = self.lock();
+        i.rollover(today());
         let b = &self.budget;
         (b.daily_usd > 0.0 && i.today >= b.daily_usd) || (b.total_usd > 0.0 && i.total >= b.total_usd)
     }
 
     /// What the model has cost in this run.
     pub fn model(&self) -> f64 {
-        self.inner.lock().unwrap().by.get(MODEL).copied().unwrap_or(0.0)
+        self.lock().by.get(MODEL).copied().unwrap_or(0.0)
     }
 
     /// What the plan has paid for in this run, at API prices.
     pub fn worth(&self) -> f64 {
-        self.inner.lock().unwrap().worth
+        self.lock().worth
     }
 
     /// (this run, today, whole ledger)
     pub fn spent(&self) -> (f64, f64, f64) {
-        let i = self.inner.lock().unwrap();
+        let mut i = self.lock();
+        i.rollover(today());
         (i.run, i.today, i.total)
     }
 }
@@ -220,7 +232,7 @@ impl Hold {
 
     pub fn settle(mut self, usd: f64, info: Value) {
         self.settled = true;
-        self.ledger.inner.lock().unwrap().held -= self.est;
+        self.ledger.lock().held -= self.est;
         self.ledger.charge(self.kind, usd, info);
     }
 }
@@ -228,7 +240,7 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         if !self.settled {
-            self.ledger.inner.lock().unwrap().held -= self.est;
+            self.ledger.lock().held -= self.est;
             self.ledger.charge(self.kind, self.est, json!({"cancelled": true, "estimated": true}));
         }
     }
@@ -314,5 +326,46 @@ mod tests {
         }
         assert!(std::fs::read_to_string(&p).unwrap().contains("\"entries\":2"));
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn midnight_rollover_resets_daily_limit_in_hold_and_exhausted() {
+        let p = std::env::temp_dir().join(format!("sayhand-ledger-rollover-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let one = estimate("gpt-6.1-terra", &Price::default(), "fast", 1);
+        let l = Ledger::open(&p, Budget { daily_usd: one * 1.5, total_usd: one * 10.0 }, Price::default()).unwrap();
+        // Hit daily limit today
+        l.charge("model", one * 2.0, json!({}));
+        assert!(l.exhausted());
+        assert!(l.hold("gpt-6.1-terra", "fast", 1).is_none());
+
+        // Simulate midnight rollover before calling exhausted()
+        l.lock().day = "2000-01-01".into();
+        assert!(!l.exhausted(), "daily spending resets on a new day");
+        assert_eq!(l.spent().1, 0.0);
+
+        // Hit daily limit again, then simulate midnight rollover before calling hold() directly
+        l.charge("model", one * 2.0, json!({}));
+        assert!(l.hold("gpt-6.1-terra", "fast", 1).is_none());
+        l.lock().day = "2000-01-01".into();
+        let h = l.hold("gpt-6.1-terra", "fast", 1).expect("hold should succeed after midnight rollover");
+        h.settle(0.0, json!({}));
+        assert!(!l.exhausted());
+
+        // Total limit must still hold across day rollovers
+        l.charge("model", one * 10.0, json!({}));
+        l.lock().day = "2000-01-01".into();
+        assert!(l.exhausted(), "total_usd is not reset by day rollover");
+        assert!(l.hold("gpt-6.1-terra", "fast", 1).is_none());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn token_cost_clamps_negative_and_overreported_cache_counts() {
+        let own = Price { input: 10.0, cached: 1.0, written: 12.0, output: 20.0 };
+        let cost = token_cost("custom", &own, "default", &json!({"input_tokens": 100, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 50}}));
+        assert!(cost > 0.0, "cost must never go negative: {cost}");
+        let neg = token_cost("custom", &own, "default", &json!({"input_tokens": -100, "output_tokens": -50}));
+        assert_eq!(neg, 0.0);
     }
 }

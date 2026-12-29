@@ -4,6 +4,7 @@
 use crate::annotate_window::Pill;
 use anyhow::{Context, Result};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -62,7 +63,7 @@ pub enum Press {
 /// Where the buttons are (x0, y0, x1, y1 on the desktop) while there are any, those on top first. What they are on lets clicks through,
 /// so it is the mouse hook that finds out whether the user means it.
 #[derive(Clone, Default)]
-pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>);
+pub struct StopButton(Arc<(Mutex<Vec<(Press, [i32; 4])>>, AtomicBool)>);
 
 impl StopButton {
     /// Only the one that stops.
@@ -71,11 +72,17 @@ impl StopButton {
     }
 
     pub fn set_all(&self, all: Vec<(Press, [i32; 4])>) {
-        *self.0.lock().unwrap() = all;
+        let mut g = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        let any = !all.is_empty();
+        *g = all;
+        self.0.1.store(any, Ordering::Release);
     }
 
     pub fn at(&self, x: i32, y: i32) -> Option<Press> {
-        self.0.lock().unwrap().iter().find(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y)).map(|b| b.0)
+        if !self.0.1.load(Ordering::Acquire) {
+            return None;
+        }
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y)).map(|b| b.0)
     }
 }
 
@@ -116,18 +123,18 @@ impl Tip {
 
     /// None while it is not on the screen.
     pub fn get(&self) -> Option<(i32, i32)> {
-        let n = self.now.lock().unwrap();
+        let n = self.now.lock().unwrap_or_else(|e| e.into_inner());
         n.at.filter(|_| n.since.is_some_and(|t| n.stays || t.elapsed() < self.rest))
     }
 
     /// Where it was last, also if it has left the screen since.
     pub fn last(&self) -> Option<(i32, i32)> {
-        self.now.lock().unwrap().at
+        self.now.lock().unwrap_or_else(|e| e.into_inner()).at
     }
 
     pub fn at(&self, x: i32, y: i32) {
         {
-            let mut n = self.now.lock().unwrap();
+            let mut n = self.now.lock().unwrap_or_else(|e| e.into_inner());
             (n.at, n.since) = (Some((x, y)), Some(Instant::now()));
         }
         self.pointer.at(x, y);
@@ -138,13 +145,13 @@ impl Tip {
     }
 
     pub fn stay(&self) {
-        self.now.lock().unwrap().stays = true;
+        self.now.lock().unwrap_or_else(|e| e.into_inner()).stays = true;
         self.pointer.stay();
     }
 
     pub fn leave(&self) {
         {
-            let mut n = self.now.lock().unwrap();
+            let mut n = self.now.lock().unwrap_or_else(|e| e.into_inner());
             (n.since, n.stays) = (None, false);
         }
         self.pointer.leave();
