@@ -64,7 +64,7 @@ pub fn hide(s: &str) -> String {
     static AUTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)(Bearer|Basic)(\s+)([A-Za-z0-9_\-.~+/]{4,}=*)").expect("a pattern"));
     static NAMED: LazyLock<Regex> = LazyLock::new(|| {
         let what = "密码|口令|验证码|密钥|passwords?|passcode|passwd|api ?keys?";
-        Regex::new(&format!(r#"(?i)({what})((?:\s|是|为|就|叫|改成|设成|换成|等于|is|was|[:：=“”"'，,])*)([A-Za-z0-9!@#$%^&*_.\-]{{4,}}|[零〇一二两三四五六七八九幺]{{4,}})"#)).expect("a pattern")
+        Regex::new(&format!(r#"(?i)({what})((?:\s|是|为|就|叫|改成|设成|换成|等于|is|was|[:：=“”"'，,])*)([\x21-\x7e]{{4,}}|[零〇一二两三四五六七八九幺]{{4,}})"#)).expect("a pattern")
     });
     // Chinese letters count as parts of a word, and a number may stand right behind one
     static KEYS: LazyLock<Regex> = LazyLock::new(|| {
@@ -357,6 +357,7 @@ pub mod tests {
     fn passwords_and_keys_are_not_kept() {
         for s in [
             "帮我登录，密码是 hunter2!",
+            "密码是 p@ss(w0rd)+=123",
             "密码：一二三四五六",
             "验证码482913",
             "my password is Tr0ub4dor",
@@ -377,6 +378,7 @@ pub mod tests {
             assert!(h.contains("[不记]"), "{s} -> {h}");
             for secret in [
                 "hunter2",
+                "w0rd)+=123",
                 "一二三四",
                 "482913",
                 "Tr0ub4dor",

@@ -54,10 +54,10 @@ fn tier_factor(tier: &str) -> f64 {
 pub fn token_cost(model: &str, own: &Price, tier: &str, usage: &Value) -> f64 {
     let n = |v: &Value| v.as_f64().unwrap_or(0.0);
     let d = &usage["input_tokens_details"];
-    let (cached, write) = (n(&d["cached_tokens"]), n(&d["cache_write_tokens"]));
+    let (cached, write) = (n(&d["cached_tokens"]).max(0.0), n(&d["cache_write_tokens"]).max(0.0));
     let p = price(model, own);
-    let plain = n(&usage["input_tokens"]) - cached - write;
-    (plain * p[0] + cached * p[1] + write * p[2] + n(&usage["output_tokens"]) * p[3]) / 1e6 * tier_factor(tier)
+    let plain = (n(&usage["input_tokens"]).max(0.0) - cached - write).max(0.0);
+    (plain * p[0] + cached * p[1] + write * p[2] + n(&usage["output_tokens"]).max(0.0) * p[3]) / 1e6 * tier_factor(tier)
 }
 
 /// About 3700 input tokens with a screenshot, 500 without; used until the real usage arrives.
@@ -358,5 +358,14 @@ mod tests {
         assert!(l.exhausted(), "total_usd is not reset by day rollover");
         assert!(l.hold("gpt-6.1-terra", "fast", 1).is_none());
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn token_cost_clamps_negative_and_overreported_cache_counts() {
+        let own = Price { input: 10.0, cached: 1.0, written: 12.0, output: 20.0 };
+        let cost = token_cost("custom", &own, "default", &json!({"input_tokens": 100, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 50}}));
+        assert!(cost > 0.0, "cost must never go negative: {cost}");
+        let neg = token_cost("custom", &own, "default", &json!({"input_tokens": -100, "output_tokens": -50}));
+        assert_eq!(neg, 0.0);
     }
 }
