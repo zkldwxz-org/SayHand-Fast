@@ -20,40 +20,79 @@ pub enum Source {
     Wav(PathBuf),
 }
 
-/// Streaming windowed-sinc resampler for one channel.
+/// Streaming windowed-sinc resampler for one channel with a precomputed polyphase coefficient table.
 struct Resampler {
-    step: f64,
-    cut: f64,
-    pos: f64,
+    from_r: usize,
+    to_r: usize,
+    /// Integer sample index relative to `head`, plus exact fractional numerator in `0..to_r`.
+    pos_int: usize,
+    frac_num: usize,
     hist: Vec<f32>,
+    /// Start index of valid unread samples inside `hist`.
+    head: usize,
+    /// Precomputed filter taps: `phases` rows of `TAPS` coefficients.
+    lut: Vec<f32>,
+    phases: usize,
 }
 
 const HALF: usize = 24;
+const TAPS: usize = HALF * 2;
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.max(1)
+}
 
 impl Resampler {
     fn new(from: u32, to: u32) -> Self {
+        let g = gcd(from, to);
+        let (from_r, to_r) = ((from / g) as usize, (to / g) as usize);
         let step = from as f64 / to as f64;
-        Self { step, cut: (1.0 / step).min(1.0) * 0.95, pos: HALF as f64, hist: vec![0.0; HALF] }
+        let cut = (1.0 / step).min(1.0) * 0.95;
+        // Exact phase table for common ratios (e.g., 48k->24k: 1 phase, 44.1k->24k: 80 phases, 16k->24k: 3 phases); else 1024-entry LUT.
+        let phases = if to_r <= 256 { to_r.max(1) } else { 1024 };
+        let mut lut = Vec::with_capacity(phases * TAPS);
+        for p in 0..phases {
+            let frac = p as f64 / phases as f64;
+            for k in 0..TAPS {
+                let d = (k as f64 + 1.0 - HALF as f64) - frac;
+                let x = std::f64::consts::PI * d * cut;
+                let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+                let win = 0.5 + 0.5 * (std::f64::consts::PI * d / (HALF as f64 + 1.0)).cos();
+                lut.push((sinc * win * cut) as f32);
+            }
+        }
+        Self { from_r, to_r, pos_int: HALF, frac_num: 0, hist: vec![0.0; HALF], head: 0, lut, phases }
     }
 
     fn feed(&mut self, input: &[f32], out: &mut Vec<f32>) {
         self.hist.extend_from_slice(input);
-        while (self.pos as usize) + HALF < self.hist.len() {
-            let c = self.pos as usize;
-            let mut acc = 0.0;
-            for i in c + 1 - HALF..=c + HALF {
-                let d = i as f64 - self.pos;
-                let x = std::f64::consts::PI * d * self.cut;
-                let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
-                let win = 0.5 + 0.5 * (std::f64::consts::PI * d / (HALF as f64 + 1.0)).cos();
-                acc += self.hist[i] as f64 * sinc * win * self.cut;
+        while self.head + self.pos_int + HALF < self.hist.len() {
+            let phase = if self.phases == self.to_r {
+                self.frac_num
+            } else {
+                ((self.frac_num as u128 * self.phases as u128) / self.to_r as u128).min((self.phases - 1) as u128) as usize
+            };
+            let taps = &self.lut[phase * TAPS..(phase + 1) * TAPS];
+            let base = self.head + self.pos_int + 1 - HALF;
+            let mut acc = 0.0f32;
+            for (s, w) in self.hist[base..base + TAPS].iter().zip(taps) {
+                acc += *s * *w;
             }
-            out.push(acc as f32);
-            self.pos += self.step;
+            out.push(acc);
+            let num = self.frac_num + self.from_r;
+            self.pos_int += num / self.to_r;
+            self.frac_num = num % self.to_r;
         }
-        let drop = (self.pos as usize + 1).saturating_sub(HALF).min(self.hist.len());
-        self.hist.drain(..drop);
-        self.pos -= drop as f64;
+        let drop = (self.pos_int + 1).saturating_sub(HALF);
+        self.head += drop;
+        self.pos_int -= drop;
+        if self.head >= 1024 || self.head * 2 >= self.hist.len() {
+            self.hist.drain(..self.head);
+            self.head = 0;
+        }
     }
 }
 
@@ -111,6 +150,9 @@ pub fn read_wav(path: &Path) -> Result<Vec<Vec<i16>>> {
             }
             b"data" => {
                 let (rate, ch) = fmt.context("wav 缺少 fmt 段")?;
+                if rate == 0 || rate > 384_000 || ch == 0 || ch > 16 {
+                    bail!("wav 参数异常：rate={rate}, channels={ch}");
+                }
                 let mut c = Chunker::new(rate, ch);
                 let pad = std::iter::repeat_n(0.0, (rate as usize / 10) * ch);
                 c.feed(body.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes(*s) as f32 / 32768.0).chain(pad), |v| out.push(v));

@@ -77,19 +77,36 @@ pub struct Gate {
 fn is_voice(chunk: &[i16]) -> bool {
     // a quarter of the samples is plenty for that
     const SPAN: usize = 160;
-    let x: Vec<f32> = chunk.chunks_exact(4).map(|c| c.iter().map(|&v| v as f32).sum()).collect();
-    let mean = x.iter().sum::<f32>() / x.len().max(1) as f32;
-    let x: Vec<f32> = x.iter().map(|v| v - mean).collect();
-    let (rate, energy) = (RATE as usize / 4, |v: &[f32]| v.iter().map(|a| a * a).sum::<f32>());
-    if x.len() < SPAN + rate / 80 {
+    let rate = RATE as usize / 4;
+    let n = chunk.len() / 4;
+    if n < SPAN + rate / 80 {
         return false;
     }
-    let (first, own) = (&x[..SPAN], energy(&x[..SPAN]));
+    let mut x = Vec::with_capacity(n);
+    let mut sum = 0.0f32;
+    for c in chunk.chunks_exact(4) {
+        let v = (c[0] as f32) + (c[1] as f32) + (c[2] as f32) + (c[3] as f32);
+        x.push(v);
+        sum += v;
+    }
+    let mean = sum / n as f32;
+    for v in &mut x {
+        *v -= mean;
+    }
+    let first = &x[..SPAN];
+    let own: f32 = first.iter().map(|a| a * a).sum();
+    if own == 0.0 {
+        return false;
+    }
+    // Maintain sliding-window energy incrementally as lag shifts by 1 sample.
+    let mut other_e: f32 = x[2..2 + SPAN].iter().map(|a| a * a).sum();
     let mut differs = false;
     (3..=rate / 80).any(|by| {
-        let other = &x[by..by + SPAN];
-        let both = (own * energy(other)).sqrt();
-        let alike = if both > 0.0 { first.iter().zip(other).map(|(a, b)| a * b).sum::<f32>() / both } else { 0.0 };
+        let out_s = x[by - 1];
+        let in_s = x[by + SPAN - 1];
+        other_e = (other_e - out_s * out_s + in_s * in_s).max(0.0);
+        let both = (own * other_e).sqrt();
+        let alike = if both > 0.0 { first.iter().zip(&x[by..by + SPAN]).map(|(a, b)| a * b).sum::<f32>() / both } else { 0.0 };
         // whatever is slow is like itself a moment later; only what was different in between has come round again
         differs |= alike < 0.5;
         differs && by >= rate / 400 && alike > 0.6

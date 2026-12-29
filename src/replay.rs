@@ -4,7 +4,7 @@
 //! No pictures are stored. For every moment at which something moved there are the squares that moved, as they had been until then; put
 //! back one after the other onto the picture of now, they show any earlier moment.
 use crate::frame::{Frame, TILE, differs};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// How far back it goes, and how much memory it may take.
@@ -68,7 +68,7 @@ impl Replay {
     pub fn note(&mut self, old: &Frame, changed: impl Iterator<Item = usize>, now: Instant) {
         let joins = self.moments.back().is_some_and(|m| now - m.until < EVERY);
         let mut m = if joins { self.moments.pop_back().expect("there is one") } else { Moment { until: now, squares: vec![] } };
-        let had: Vec<usize> = m.squares.iter().map(|s| s.0).collect();
+        let mut had: HashSet<usize> = m.squares.iter().map(|s| s.0).collect();
         for k in changed {
             let (came, kept) = self.last.get(&k).map_or((None, None), |l| (Some(l.0), Some(l.1)));
             let within = |t: Option<Instant>, d| t.is_some_and(|t| now - t < d);
@@ -76,9 +76,14 @@ impl Replay {
                 self.last.entry(k).and_modify(|l| l.0 = now);
                 continue;
             }
+            had.insert(k);
             self.last.insert(k, (now, now));
             let [x0, y0, x1, y1] = square(k, (old.w, old.h));
-            let px: Vec<u8> = (y0..y1).flat_map(|y| &old.bgra[(y * old.w as usize + x0) * 4..(y * old.w as usize + x1) * 4]).copied().collect();
+            let mut px = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+            let w = old.w as usize;
+            for y in y0..y1 {
+                px.extend_from_slice(&old.bgra[(y * w + x0) * 4..(y * w + x1) * 4]);
+            }
             self.bytes += px.len();
             m.squares.push((k, px.into()));
         }
@@ -119,7 +124,11 @@ impl Replay {
         let (mut gone, mut new) = (HashMap::new(), HashMap::new());
         for (k, l) in looks.iter().filter(|(_, l)| l.len() <= MANY) {
             let [x0, y0, x1, y1] = square(*k, (frame.w, frame.h));
-            let now: Vec<u8> = (y0..y1).flat_map(|y| &frame.bgra[(y * frame.w as usize + x0) * 4..(y * frame.w as usize + x1) * 4]).copied().collect();
+            let mut now = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+            let w = frame.w as usize;
+            for y in y0..y1 {
+                now.extend_from_slice(&frame.bgra[(y * w + x0) * 4..(y * w + x1) * 4]);
+            }
             let (first, between) = l.split_last().expect("there is one");
             gone.insert(*k, between.iter().map(|b| other(b, &now).min(other(b, first))).max().unwrap_or(0));
             new.insert(*k, other(first, &now));
@@ -160,9 +169,10 @@ impl Replay {
         }).collect();
         all.sort_by_key(|l| std::cmp::Reverse(l.1[0].0));
         let mut out: Vec<(usize, Look)> = thin(all).into_iter().map(|(n, seen)| (n, Look { px: vec![], seen })).collect();
+        let wanted: HashMap<usize, usize> = out.iter().enumerate().map(|(idx, (n, _))| (*n, idx)).collect();
         self.walk(frame, area, since, now, |n, px, _, _| {
-            if let Some(l) = out.iter_mut().find(|l| l.0 == n) {
-                l.1.px = px.to_vec();
+            if let Some(&idx) = wanted.get(&n) {
+                out[idx].1.px = px.to_vec();
             }
         });
         out.into_iter().map(|l| l.1).collect()
@@ -172,7 +182,10 @@ impl Replay {
     fn walk(&self, frame: &Frame, area: [u32; 4], since: Instant, now: Instant, mut at: impl FnMut(usize, &[u8], Duration, Duration)) {
         let [ax0, ay0, ax1, ay1] = area.map(|v| v as usize);
         let (w, row) = (frame.w as usize, (ax1 - ax0) * 4);
-        let mut px: Vec<u8> = (ay0..ay1).flat_map(|y| &frame.bgra[(y * w + ax0) * 4..(y * w + ax1) * 4]).copied().collect();
+        let mut px = Vec::with_capacity((ay1 - ay0) * row);
+        for y in ay0..ay1 {
+            px.extend_from_slice(&frame.bgra[(y * w + ax0) * 4..(y * w + ax1) * 4]);
+        }
         let ago = |t: Instant| now.saturating_duration_since(t);
         let (mut n, mut end) = (0, Duration::ZERO);
         for m in self.moments.iter().rev().take_while(|m| m.until > since) {

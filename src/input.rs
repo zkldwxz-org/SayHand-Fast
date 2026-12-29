@@ -136,7 +136,8 @@ fn token_elevated(process: HANDLE) -> windows::core::Result<bool> {
 }
 
 pub fn we_are_elevated() -> bool {
-    token_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false)
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(|| token_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false))
 }
 
 /// Being refused the answer is an answer too: only a more privileged process can refuse.

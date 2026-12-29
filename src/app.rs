@@ -327,10 +327,16 @@ fn rewritten(known: &mut String, last: &mut String, now: String) -> bool {
 /// Whatever is written into the settings file counts without a restart.
 async fn reread(app: Arc<App>) {
     let (file, mut last, mut tick) = (Home(app.folder.clone()).settings(), String::new(), tokio::time::interval(REREAD));
+    let mut stamp: Option<(u64, Option<std::time::SystemTime>)> = None;
     loop {
         tick.tick().await;
+        let cur = std::fs::metadata(&file).ok().map(|m| (m.len(), m.modified().ok()));
+        if cur.is_some() && cur == stamp {
+            continue;
+        }
         // whoever writes it may have it to themselves for a moment
         let Ok(now) = read_text(&file) else { continue };
+        stamp = cur;
         if rewritten(&mut app.read.lock().unwrap(), &mut last, now) {
             app.changed(false);
         }

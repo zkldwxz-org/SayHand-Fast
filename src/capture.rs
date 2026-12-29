@@ -73,28 +73,42 @@ fn gdi(d: &Display, index: usize) -> Option<Frame> {
 /// Returns it as the user sees it, and its size.
 fn upright(px: Vec<u8>, w: u32, h: u32, turn: DXGI_MODE_ROTATION) -> (Vec<u8>, u32, u32) {
     let (a, b) = (w as usize, h as usize);
-    // which of the delivered pixels belongs at (x, y)
-    let from: &dyn Fn(usize, usize) -> usize = match turn {
-        DXGI_MODE_ROTATION_ROTATE90 => &|x, y| (b - 1 - x) * a + y,
-        DXGI_MODE_ROTATION_ROTATE180 => &|x, y| (b - 1 - y) * a + a - 1 - x,
-        DXGI_MODE_ROTATION_ROTATE270 => &|x, y| x * a + a - 1 - y,
+    let (out_w, out_h) = match turn {
+        DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => (h, w),
+        DXGI_MODE_ROTATION_ROTATE180 => (w, h),
         _ => return (px, w, h),
     };
-    let (w, h) = if turn == DXGI_MODE_ROTATION_ROTATE180 { (w, h) } else { (h, w) };
     let src = px.as_chunks::<4>().0;
-    let mut out = vec![0u8; px.len()];
+    let mut out = Vec::<u8>::with_capacity(px.len());
+    // Every pixel in `out` is overwritten below before being read.
+    unsafe { out.set_len(px.len()) };
     let dst = out.as_chunks_mut::<4>().0;
-    // in small squares: a whole row would go through all of the memory
+    // Monomorphized per rotation to eliminate per-pixel dynamic dispatch; 32x32 tiles preserve cache locality.
     const SIDE: usize = 32;
-    let (cols, rows) = (w as usize, h as usize);
-    for (y0, x0) in (0..rows).step_by(SIDE).flat_map(|y| (0..cols).step_by(SIDE).map(move |x| (y, x))) {
-        for y in y0..(y0 + SIDE).min(rows) {
-            for x in x0..(x0 + SIDE).min(cols) {
-                dst[y * cols + x] = src[from(x, y)];
+    let (cols, rows) = (out_w as usize, out_h as usize);
+    macro_rules! rotate_tiles {
+        ($idx:expr) => {
+            for y0 in (0..rows).step_by(SIDE) {
+                for x0 in (0..cols).step_by(SIDE) {
+                    let y1 = (y0 + SIDE).min(rows);
+                    let x1 = (x0 + SIDE).min(cols);
+                    for y in y0..y1 {
+                        let row_off = y * cols;
+                        for x in x0..x1 {
+                            dst[row_off + x] = src[$idx(x, y)];
+                        }
+                    }
+                }
             }
-        }
+        };
     }
-    (out, w, h)
+    match turn {
+        DXGI_MODE_ROTATION_ROTATE90 => rotate_tiles!(|x: usize, y: usize| (b - 1 - x) * a + y),
+        DXGI_MODE_ROTATION_ROTATE180 => rotate_tiles!(|x: usize, y: usize| (b - 1 - y) * a + a - 1 - x),
+        DXGI_MODE_ROTATION_ROTATE270 => rotate_tiles!(|x: usize, y: usize| x * a + a - 1 - y),
+        _ => unreachable!(),
+    }
+    (out, out_w, out_h)
 }
 
 impl Duplicator {
@@ -159,10 +173,18 @@ impl Duplicator {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
             let row = *w as usize * 4;
-            let mut bgra = vec![0u8; row * *h as usize];
-            for (y, line) in bgra.chunks_exact_mut(row).enumerate() {
-                let src = (m.pData as *const u8).add(y * m.RowPitch as usize);
-                std::ptr::copy_nonoverlapping(src, line.as_mut_ptr(), row);
+            let len = row * *h as usize;
+            let mut bgra = Vec::<u8>::with_capacity(len);
+            // Every byte is overwritten by the copy below before returning.
+            unsafe { bgra.set_len(len) };
+            let pitch = m.RowPitch as usize;
+            if pitch == row {
+                std::ptr::copy_nonoverlapping(m.pData as *const u8, bgra.as_mut_ptr(), len);
+            } else {
+                for (y, line) in bgra.chunks_exact_mut(row).enumerate() {
+                    let src = (m.pData as *const u8).add(y * pitch);
+                    std::ptr::copy_nonoverlapping(src, line.as_mut_ptr(), row);
+                }
             }
             self.ctx.Unmap(st, 0);
             let (bgra, w, h) = upright(bgra, *w, *h, self.turn);

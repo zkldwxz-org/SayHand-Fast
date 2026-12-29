@@ -328,10 +328,18 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
         note = std::mem::replace(&mut text, t("需要确认", "Please confirm").into());
     }
     if wide(&text) > WIDE {
-        while !text.is_empty() && wide(&format!("{text}…")) > WIDE {
-            text.pop();
+        let chars: Vec<char> = text.chars().collect();
+        let (mut lo, mut hi) = (0usize, chars.len());
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let cand: String = chars[..mid].iter().copied().chain(['…']).collect();
+            if wide(&cand) <= WIDE {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
         }
-        text.push('…');
+        text = chars[..lo].iter().copied().chain(['…']).collect();
     }
     let text_w = if text.is_empty() { 0.0 } else { wide(&text) };
     let end = WORDS + text_w;
@@ -556,6 +564,27 @@ impl Picture {
             return;
         }
         let (step, tall) = (p.w as f32 / side, side * p.h as f32 / p.w as f32);
+        // Fast path for 1:1 integer-aligned blits (avoids software bilinear sampling per pixel).
+        let ax = at.0.round();
+        let ay = at.1.round();
+        if (side - p.w as f32).abs() < 1e-3 && (at.0 - ax).abs() < 1e-3 && (at.1 - ay).abs() < 1e-3 {
+            let (ox, oy) = (ax as isize, ay as isize);
+            let y0 = oy.max(0) as usize;
+            let y1 = (oy + p.h as isize).clamp(0, self.h as isize) as usize;
+            let x0 = ox.max(0) as usize;
+            let x1 = (ox + p.w as isize).clamp(0, self.w as isize) as usize;
+            for y in y0..y1 {
+                let sy = (y as isize - oy) as usize;
+                for x in x0..x1 {
+                    let sx = (x as isize - ox) as usize;
+                    let k = alpha * mask.map_or(1.0, |m| m[y * self.w + x] as f32 / 255.0);
+                    let src = (sy * p.w + sx) * 4;
+                    let c = [p.px[src] as f32 * k, p.px[src + 1] as f32 * k, p.px[src + 2] as f32 * k, p.px[src + 3] as f32 * k];
+                    self.over(y * self.w + x, c);
+                }
+            }
+            return;
+        }
         let get = |x: i32, y: i32, c: usize| if x < 0 || y < 0 || x >= p.w as i32 || y >= p.h as i32 { 0.0 } else { p.px[(y as usize * p.w + x as usize) * 4 + c] as f32 };
         for y in at.1.floor().max(0.0) as usize..((at.1 + tall).ceil().max(0.0) as usize).min(self.h) {
             for x in at.0.floor().max(0.0) as usize..((at.0 + side).ceil().max(0.0) as usize).min(self.w) {
@@ -1375,6 +1404,9 @@ impl Stage {
         let (x, y) = (left - corner.0, self.screen[1] as f32 + top * k - corner.1);
         let key = [size.0 as f32, size.1 as f32, x, y, w * k, white];
         let (flat, thin) = self.wobble(now);
+        if self.wobbled.is_some_and(|(since, _)| now.saturating_duration_since(since).as_secs_f32() >= WOBBLE) {
+            self.wobbled = None;
+        }
         if self.strip.as_ref().is_none_or(|s| s.0 != key || self.high.moves(now) || self.wobbled.is_some()) {
             let (p, mask) = strip(size.0, size.1, [x + thin * k, y + flat * k, (w - 2.0 * thin) * k, (h - 2.0 * flat) * k], k, white);
             self.strip = Some((key, p, mask));

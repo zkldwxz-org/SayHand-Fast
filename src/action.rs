@@ -255,7 +255,40 @@ impl Action {
 
     /// The name of its function.
     pub fn name(&self) -> String {
-        self.describe().split('(').next().unwrap_or("").into()
+        match self {
+            Self::Click { .. } => "click",
+            Self::DoubleClick { .. } => "double_click",
+            Self::RightClick { .. } => "right_click",
+            Self::Move { .. } => "move",
+            Self::Drag { .. } => "drag",
+            Self::Hold { .. } => "hold",
+            Self::Release => "release",
+            Self::Scroll { .. } => "scroll",
+            Self::Type { .. } => "type_text",
+            Self::Hotkey { .. } => "hotkey",
+            Self::OpenApp { .. } => "open_app",
+            Self::Pause { .. } => "pause",
+            Self::Wait { .. } => "wait",
+            Self::AskConfirm { .. } => "ask_confirm",
+            Self::SwitchDisplay { .. } => "switch_display",
+            Self::LookBack { .. } => "look_back",
+            Self::PastDays { .. } => "past_days",
+            Self::Remember => "remember",
+            Self::LookCloser { .. } => "look_closer",
+            Self::Watch { .. } => WATCH,
+            Self::Task { .. } => "task",
+            Self::TakeNote { .. } => "take_note",
+            Self::Reply { .. } => "reply",
+            Self::Draw { .. } => "draw",
+            Self::Label { .. } => "label",
+            Self::EditText { .. } => "edit_text",
+            Self::MoveMark { .. } => "move_mark",
+            Self::Erase { .. } => "erase",
+            Self::Restyle { .. } => "restyle",
+            Self::ShowAgain { .. } => "show_again",
+            Self::Done => "done",
+        }
+        .into()
     }
 
     /// Only draws or writes over the screen.

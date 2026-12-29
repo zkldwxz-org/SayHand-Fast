@@ -377,7 +377,7 @@ impl Calm {
         match m {
             None => true,
             Some(t) => {
-                let skip = |k: usize| self.restless[k] || also.get(k).copied().unwrap_or(false);
+                let skip = |k: usize| self.restless.get(k).copied().unwrap_or(false) || also.get(k).copied().unwrap_or(false);
                 t.iter().enumerate().filter(|&(k, _)| !skip(k)).map(|(_, &n)| n as u32).sum::<u32>() > self.threshold
             }
         }
@@ -387,22 +387,32 @@ impl Calm {
 /// Squares that kept changing since `since`, over a while and up to now: motion the step started, or uncovered,
 /// that does not stop (a live wallpaper behind the windows just minimised, a video that began to play).
 fn restless_since(history: &VecDeque<(Instant, Moved)>, since: Instant, now: Instant, tiles: usize) -> Vec<bool> {
-    let mut times: Vec<Vec<Instant>> = vec![vec![]; tiles];
+    let mut counts = vec![0u32; tiles];
+    let mut first: Vec<Option<Instant>> = vec![None; tiles];
+    let mut last: Vec<Option<Instant>> = vec![None; tiles];
     for (t, m) in history.iter().filter(|(t, _)| *t >= since) {
         let Some(m) = m else {
             // another display: nothing before this is comparable
-            times.iter_mut().for_each(Vec::clear);
+            counts.fill(0);
+            first.fill(None);
+            last.fill(None);
             continue;
         };
         for (k, &n) in m.iter().enumerate().take(tiles) {
             if n > 0 {
-                times[k].push(*t);
+                counts[k] += 1;
+                if first[k].is_none() {
+                    first[k] = Some(*t);
+                }
+                last[k] = Some(*t);
             }
         }
     }
-    times
-        .iter()
-        .map(|t| t.len() >= 4 && t[t.len() - 1] - t[0] >= Duration::from_millis(400) && now - t[t.len() - 1] <= Duration::from_millis(250))
+    (0..tiles)
+        .map(|k| {
+            counts[k] >= 4
+                && first[k].zip(last[k]).is_some_and(|(a, b)| b - a >= Duration::from_millis(400) && now - b <= Duration::from_millis(250))
+        })
         .collect()
 }
 
@@ -421,16 +431,31 @@ impl Inner {
     fn calm(&self, at: Instant) -> Calm {
         let Some(f) = &self.frame else { return Calm { restless: vec![], threshold: 0, blind: false } };
         let (tw, th) = f.tiles();
+        let tiles = tw * th;
         let threshold = f.threshold();
         // seen moving several times over a while, and still moving when the step began
         let recent: Vec<_> = self.history.iter().filter(|(t, _)| *t <= at && at - *t <= Duration::from_millis(800)).collect();
-        let mut restless = vec![false; tw * th];
+        let mut restless = vec![false; tiles];
         if !recent.iter().any(|(_, m)| m.is_none()) {
-            for (i, r) in restless.iter_mut().enumerate() {
-                let times: Vec<Instant> = recent.iter().filter(|(_, m)| m.as_ref().is_some_and(|m| m.get(i).is_some_and(|&n| n > 0))).map(|(t, _)| *t).collect();
-                *r = times.len() >= 3
-                    && times[times.len() - 1] - times[0] >= Duration::from_millis(400)
-                    && at - times[times.len() - 1] <= Duration::from_millis(250);
+            let mut counts = vec![0u32; tiles];
+            let mut first: Vec<Option<Instant>> = vec![None; tiles];
+            let mut last: Vec<Option<Instant>> = vec![None; tiles];
+            for (t, m) in &recent {
+                if let Some(m) = m {
+                    for (i, &n) in m.iter().enumerate().take(tiles) {
+                        if n > 0 {
+                            counts[i] += 1;
+                            if first[i].is_none() {
+                                first[i] = Some(*t);
+                            }
+                            last[i] = Some(*t);
+                        }
+                    }
+                }
+            }
+            for i in 0..tiles {
+                restless[i] = counts[i] >= 3
+                    && first[i].zip(last[i]).is_some_and(|(a, b)| b - a >= Duration::from_millis(400) && at - b <= Duration::from_millis(250));
             }
         }
         // small things wandering all over the screen (snow on a wallpaper) are the floor, if they kept going;
