@@ -1,0 +1,25 @@
+name: Windows CI
+
+on:
+  push:
+    branches:
+      - ci-verify
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TEST_THREADS: "4"
+
+jobs:
+  check-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets -- -A clippy::approx_constant
+      - name: Test
+        run: cargo test --release
